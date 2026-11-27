@@ -1,0 +1,1137 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import * as THREE from 'three';
+import { Canvas, ThreeEvent, useFrame, useThree } from '@react-three/fiber';
+import {
+  Grid,
+  Line,
+  OrbitControls,
+  OrthographicCamera,
+  PerspectiveCamera,
+  TransformControls,
+} from '@react-three/drei';
+import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
+import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import {
+  CameraPreset,
+  ComponentTemplate,
+  ComponentType,
+  SceneNode,
+  Vec3,
+} from '../../types/workspace';
+import { Node3DRenderer } from './Node3DRenderer';
+import { Connection3DRenderer } from './Connection3DRenderer';
+import { SelectionBoundsOverlay, getNodeWorldBox } from './SelectionBounds3D';
+import { getPortWorldPosition } from '../../engine/pathGeometry';
+
+const PRESET_POSITIONS: Record<CameraPreset, Vec3> = {
+  isometric: [11.2, 9.4, 11.2],
+  top: [0.01, 16.5, 0.01],
+  front: [0, 4.2, 14.5],
+  side: [14.5, 4.2, 0],
+  free: [11.2, 9.4, 11.2],
+};
+
+interface AlignmentGuide {
+  points: [Vec3, Vec3];
+}
+
+interface MarqueeRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+interface SceneControllerProps {
+  containerRef: React.RefObject<HTMLDivElement>;
+  nodeObjects: React.MutableRefObject<Record<string, THREE.Group | null>>;
+  isTransforming: boolean;
+  setIsTransforming: (v: boolean) => void;
+  cursorPoint: THREE.Vector3 | null;
+  setCursorPoint: (p: THREE.Vector3 | null) => void;
+  altHeld: boolean;
+  marqueeTriggerRef: React.MutableRefObject<((rect: MarqueeRect, additive: boolean) => void) | null>;
+  dropRaycasterRef: React.MutableRefObject<((clientX: number, clientY: number) => Vec3) | null>;
+  onStartDirectDrag: (nodeId: string, e: ThreeEvent<PointerEvent>) => void;
+  onNodeRightDown: (nodeId: string, e: ThreeEvent<PointerEvent>) => void;
+  onEmptyGroundPointerDown: (e: ThreeEvent<PointerEvent>) => void;
+  alignmentGuides: AlignmentGuide[];
+}
+
+const SceneController: React.FC<SceneControllerProps> = ({
+  containerRef,
+  nodeObjects,
+  isTransforming,
+  setIsTransforming,
+  cursorPoint,
+  setCursorPoint,
+  altHeld,
+  marqueeTriggerRef,
+  dropRaycasterRef,
+  onStartDirectDrag,
+  onNodeRightDown,
+  onEmptyGroundPointerDown,
+  alignmentGuides,
+}) => {
+  const orbitRef = useRef<OrbitControlsImpl>(null);
+  const multiPivotRef = useRef<THREE.Group>(null);
+  const { camera, gl } = useThree();
+
+  const activeScene = useWorkspaceStore((s) => s.getActiveScene());
+  const selectedNodeIds = useWorkspaceStore((s) => s.selectedNodeIds);
+  const selectedConnectionId = useWorkspaceStore((s) => s.selectedConnectionId);
+  const transformMode = useWorkspaceStore((s) => s.transformMode);
+  const isSpaceHandActive = useWorkspaceStore((s) => s.isSpaceHandActive);
+  const cameraMode = useWorkspaceStore((s) => s.cameraMode);
+  const cameraPreset = useWorkspaceStore((s) => s.cameraPreset);
+  const cameraTrigger = useWorkspaceStore((s) => s.cameraTrigger);
+  const cameraCommand = useWorkspaceStore((s) => s.cameraCommand);
+  const connectingFrom = useWorkspaceStore((s) => s.connectingFrom);
+  const cancelConnecting = useWorkspaceStore((s) => s.cancelConnecting);
+  const setSelectedNodes = useWorkspaceStore((s) => s.setSelectedNodes);
+  const updateNode = useWorkspaceStore((s) => s.updateNode);
+  const updateNodesBatch = useWorkspaceStore((s) => s.updateNodesBatch);
+  const pushHistorySnapshot = useWorkspaceStore((s) => s.pushHistorySnapshot);
+  const advanceTime = useWorkspaceStore((s) => s.advanceTime);
+  const theme = useWorkspaceStore((s) => s.theme);
+
+  const transitionPos = useRef<THREE.Vector3 | null>(null);
+  const transitionTarget = useRef<THREE.Vector3 | null>(null);
+
+  const isHandMode = isSpaceHandActive || transformMode === 'hand';
+
+  // Camera Preset Transitions
+  useEffect(() => {
+    if (cameraPreset !== 'free') {
+      const targetPos = PRESET_POSITIONS[cameraPreset];
+      transitionPos.current = new THREE.Vector3(...targetPos);
+      transitionTarget.current = new THREE.Vector3(0, 0.3, 0);
+    }
+  }, [cameraPreset, cameraTrigger, cameraMode]);
+
+  // Camera Commands: Fit Scene (Shift+1), Focus Selection (Shift+2), Zoom In/Out (Ctrl +/-)
+  useEffect(() => {
+    if (!cameraCommand || !orbitRef.current) return;
+    const cmd = cameraCommand.type;
+
+    if (cmd === 'zoomIn' || cmd === 'zoomOut') {
+      const factor = cmd === 'zoomIn' ? 0.8 : 1.25;
+      if (camera instanceof THREE.OrthographicCamera) {
+        camera.zoom = Math.max(10, Math.min(180, camera.zoom / factor));
+        camera.updateProjectionMatrix();
+      } else {
+        const offset = camera.position.clone().sub(orbitRef.current.target);
+        offset.multiplyScalar(factor);
+        if (offset.length() >= 2 && offset.length() <= 75) {
+          transitionPos.current = orbitRef.current.target.clone().add(offset);
+          transitionTarget.current = orbitRef.current.target.clone();
+        }
+      }
+      return;
+    }
+
+    if (cmd === 'reset') {
+      transitionPos.current = new THREE.Vector3(...PRESET_POSITIONS.isometric);
+      transitionTarget.current = new THREE.Vector3(0, 0.3, 0);
+      return;
+    }
+
+    // Fit or Focus
+    const targetNodes =
+      cmd === 'focus' && selectedNodeIds.length > 0
+        ? activeScene.nodes.filter((n) => selectedNodeIds.includes(n.id) && n.visible !== false)
+        : activeScene.nodes.filter((n) => n.visible !== false);
+
+    if (targetNodes.length === 0) {
+      transitionPos.current = new THREE.Vector3(...PRESET_POSITIONS.isometric);
+      transitionTarget.current = new THREE.Vector3(0, 0.3, 0);
+      return;
+    }
+
+    const box = new THREE.Box3();
+    targetNodes.forEach((n) => box.union(getNodeWorldBox(n)));
+    const center = box.getCenter(new THREE.Vector3());
+    const sphere = box.getBoundingSphere(new THREE.Sphere());
+    const radius = Math.max(1.2, sphere.radius);
+
+    const dir = camera.position.clone().sub(orbitRef.current.target);
+    if (dir.lengthSq() < 0.01) dir.set(1, 0.8, 1);
+    dir.normalize();
+
+    const dist = Math.max(4, Math.min(42, radius * 2.75));
+    transitionTarget.current = center.clone();
+    transitionPos.current = center.clone().add(dir.multiplyScalar(dist));
+
+    if (camera instanceof THREE.OrthographicCamera) {
+      camera.zoom = Math.max(16, Math.min(120, 220 / Math.max(1.5, radius)));
+      camera.updateProjectionMatrix();
+    }
+  }, [cameraCommand, activeScene.nodes, selectedNodeIds, camera]);
+
+  // Register 2D Marquee Projection Callback
+  useEffect(() => {
+    marqueeTriggerRef.current = (rect: MarqueeRect, additive: boolean) => {
+      const el = containerRef.current;
+      if (!el) return;
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      const hitIds: string[] = [];
+
+      for (const node of activeScene.nodes) {
+        if (node.visible === false || node.locked) continue;
+        const box = getNodeWorldBox(node);
+        const center = box.getCenter(new THREE.Vector3());
+        const projected = center.project(camera);
+        if (projected.z > 1) continue; // behind camera
+        const sx = (projected.x * 0.5 + 0.5) * w;
+        const sy = (-projected.y * 0.5 + 0.5) * h;
+
+        const inside =
+          sx >= rect.x &&
+          sx <= rect.x + rect.w &&
+          sy >= rect.y &&
+          sy <= rect.y + rect.h;
+        if (inside) {
+          hitIds.push(node.id);
+        }
+      }
+
+      if (additive) {
+        const merged = Array.from(new Set([...selectedNodeIds, ...hitIds]));
+        setSelectedNodes(merged);
+      } else {
+        setSelectedNodes(hitIds);
+      }
+    };
+  }, [activeScene.nodes, camera, containerRef, marqueeTriggerRef, selectedNodeIds, setSelectedNodes]);
+
+  // Register Ground Raycaster for Drag-and-Drop Spawning
+  useEffect(() => {
+    dropRaycasterRef.current = (clientX: number, clientY: number): Vec3 => {
+      const rect = gl.domElement.getBoundingClientRect();
+      const ndc = new THREE.Vector2(
+        ((clientX - rect.left) / rect.width) * 2 - 1,
+        -((clientY - rect.top) / rect.height) * 2 + 1
+      );
+      const raycaster = new THREE.Raycaster();
+      raycaster.setFromCamera(ndc, camera);
+      const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+      const out = new THREE.Vector3();
+      const hit = raycaster.ray.intersectPlane(plane, out);
+      if (hit) {
+        return [Number(out.x.toFixed(2)), 0, Number(out.z.toFixed(2))];
+      }
+      return [0, 0, 0];
+    };
+  }, [camera, dropRaycasterRef, gl.domElement]);
+
+  // Ctrl + Mouse Wheel smooth zoom toward cursor
+  useEffect(() => {
+    const dom = gl.domElement;
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || !orbitRef.current) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const factor = e.deltaY > 0 ? 1.12 : 0.89;
+      if (camera instanceof THREE.OrthographicCamera) {
+        camera.zoom = Math.max(10, Math.min(180, camera.zoom / factor));
+        camera.updateProjectionMatrix();
+      } else {
+        const offset = camera.position.clone().sub(orbitRef.current.target);
+        const nextLen = Math.max(2, Math.min(75, offset.length() * factor));
+        offset.setLength(nextLen);
+        camera.position.copy(orbitRef.current.target.clone().add(offset));
+        orbitRef.current.update();
+      }
+    };
+    dom.addEventListener('wheel', onWheel, { passive: false });
+    return () => dom.removeEventListener('wheel', onWheel);
+  }, [camera, gl.domElement]);
+
+  useFrame((_, delta) => {
+    advanceTime(delta);
+
+    if (transitionPos.current && transitionTarget.current && orbitRef.current) {
+      const k = Math.min(1, delta * 8);
+      camera.position.lerp(transitionPos.current, k);
+      orbitRef.current.target.lerp(transitionTarget.current, k);
+      orbitRef.current.update();
+      if (
+        camera.position.distanceTo(transitionPos.current) < 0.04 &&
+        orbitRef.current.target.distanceTo(transitionTarget.current) < 0.04
+      ) {
+        transitionPos.current = null;
+        transitionTarget.current = null;
+      }
+    }
+  });
+
+  // Selected Nodes & Multi-Selection Pivot Setup
+  const selectedNodes = useMemo(
+    () => activeScene.nodes.filter((n) => selectedNodeIds.includes(n.id) && n.visible !== false),
+    [activeScene.nodes, selectedNodeIds]
+  );
+  const anySelectedLocked = selectedNodes.some((n) => n.locked);
+  const singleSelectedId = selectedNodes.length === 1 ? selectedNodes[0].id : null;
+  const singleSelectedObj = singleSelectedId ? nodeObjects.current[singleSelectedId] : null;
+
+  const gizmoMode: 'translate' | 'rotate' | 'scale' | null =
+    transformMode === 'translate' || transformMode === 'rotate' || transformMode === 'scale'
+      ? transformMode
+      : transformMode === 'universal'
+      ? 'translate'
+      : null;
+
+  // Keep multiPivotRef centered at centroid of multi-selection
+  const multiCentroid = useMemo(() => {
+    if (selectedNodes.length <= 1) return new THREE.Vector3();
+    const c = new THREE.Vector3();
+    selectedNodes.forEach((n) => c.add(new THREE.Vector3(...n.position)));
+    c.divideScalar(selectedNodes.length);
+    return c;
+  }, [selectedNodes]);
+
+  useEffect(() => {
+    if (multiPivotRef.current && selectedNodes.length > 1 && !isTransforming) {
+      multiPivotRef.current.position.copy(multiCentroid);
+      multiPivotRef.current.rotation.set(0, 0, 0);
+      multiPivotRef.current.scale.set(1, 1, 1);
+    }
+  }, [multiCentroid, selectedNodes.length, isTransforming]);
+
+  const multiStartSnapshot = useRef<{
+    pivotPos: THREE.Vector3;
+    nodes: Array<{ id: string; position: THREE.Vector3; rotation: THREE.Euler; scale: THREE.Vector3 }>;
+  } | null>(null);
+
+  const handleMultiTransformChange = () => {
+    if (!multiPivotRef.current || !multiStartSnapshot.current) return;
+    const pivot = multiPivotRef.current;
+    const snap = multiStartSnapshot.current;
+    const deltaPos = pivot.position.clone().sub(snap.pivotPos);
+    const deltaQuat = pivot.quaternion.clone();
+    const deltaScale = pivot.scale.clone();
+
+    snap.nodes.forEach((sn) => {
+      const obj = nodeObjects.current[sn.id];
+      if (!obj) return;
+      const rel = sn.position.clone().sub(snap.pivotPos);
+      rel.multiply(deltaScale).applyQuaternion(deltaQuat);
+      obj.position.copy(snap.pivotPos).add(deltaPos).add(rel);
+      obj.position.y = Math.max(0, obj.position.y);
+
+      const q = deltaQuat.clone().multiply(new THREE.Quaternion().setFromEuler(sn.rotation));
+      obj.rotation.setFromQuaternion(q);
+
+      obj.scale.set(
+        Math.max(0.2, sn.scale.x * deltaScale.x),
+        Math.max(0.2, sn.scale.y * deltaScale.y),
+        Math.max(0.2, sn.scale.z * deltaScale.z)
+      );
+    });
+  };
+
+  const connectingStartPos = useMemo(() => {
+    if (!connectingFrom) return null;
+    const node = activeScene.nodes.find((n) => n.id === connectingFrom.nodeId);
+    if (!node) return null;
+    return getPortWorldPosition(node, connectingFrom.portId);
+  }, [connectingFrom, activeScene.nodes]);
+
+  const handleGroundPointerMove = (e: ThreeEvent<PointerEvent>) => {
+    if (connectingFrom) {
+      setCursorPoint(e.point.clone());
+    }
+  };
+
+  const handleGroundPointerDown = (e: ThreeEvent<PointerEvent>) => {
+    if (isHandMode) return;
+    if (connectingFrom && e.button === 0) {
+      cancelConnecting();
+      return;
+    }
+    onEmptyGroundPointerDown(e);
+  };
+
+  const gridCellColor = theme === 'dark' ? '#2c2824' : '#e2d7c7';
+  const gridSectionColor = theme === 'dark' ? '#494158' : '#cabca8';
+  const snapActive = activeScene.snapToGrid && !altHeld;
+
+  const orbitMouseButtons = useMemo(() => {
+    if (isHandMode) {
+      return {
+        LEFT: THREE.MOUSE.PAN,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.ROTATE,
+      };
+    }
+    if (altHeld && !isTransforming) {
+      return {
+        LEFT: THREE.MOUSE.ROTATE,
+        MIDDLE: THREE.MOUSE.PAN,
+        RIGHT: THREE.MOUSE.ROTATE,
+      };
+    }
+    return {
+      LEFT: undefined as unknown as THREE.MOUSE,
+      MIDDLE: THREE.MOUSE.PAN,
+      RIGHT: THREE.MOUSE.ROTATE,
+    };
+  }, [isHandMode, altHeld, isTransforming]);
+
+  const gizmoTargetObj =
+    selectedNodes.length === 1
+      ? singleSelectedObj
+      : selectedNodes.length > 1
+      ? multiPivotRef.current
+      : null;
+
+  return (
+    <>
+      {cameraMode === 'perspective' ? (
+        <PerspectiveCamera makeDefault position={[11.2, 9.4, 11.2]} fov={42} near={0.1} far={250} />
+      ) : (
+        <OrthographicCamera makeDefault position={[12, 10, 12]} zoom={42} near={-100} far={250} />
+      )}
+
+      <OrbitControls
+        ref={orbitRef}
+        makeDefault
+        enabled={!isTransforming}
+        enableDamping
+        dampingFactor={0.08}
+        zoomToCursor
+        mouseButtons={orbitMouseButtons}
+        maxPolarAngle={Math.PI / 2 - 0.03}
+        minDistance={2}
+        maxDistance={75}
+        onStart={() => {
+          transitionPos.current = null;
+          transitionTarget.current = null;
+        }}
+      />
+
+      {/* Clean Studio Lighting */}
+      <ambientLight intensity={theme === 'dark' ? 0.62 : 0.88} />
+      <directionalLight
+        position={[10, 16, 10]}
+        intensity={theme === 'dark' ? 1.35 : 1.15}
+        castShadow
+        shadow-mapSize={[2048, 2048]}
+        shadow-camera-near={1}
+        shadow-camera-far={45}
+        shadow-camera-left={-15}
+        shadow-camera-right={15}
+        shadow-camera-top={15}
+        shadow-camera-bottom={-15}
+      />
+      <directionalLight
+        position={[-10, 8, -8]}
+        intensity={theme === 'dark' ? 0.45 : 0.35}
+        color="#c4b5fd"
+      />
+
+      {/* Infinite-feeling 3D Engineering Grid */}
+      {activeScene.showGrid && (
+        <Grid
+          position={[0, 0, 0]}
+          args={[80, 80]}
+          cellSize={activeScene.gridSize}
+          cellThickness={0.65}
+          cellColor={gridCellColor}
+          sectionSize={activeScene.gridSize * 5}
+          sectionThickness={1.2}
+          sectionColor={gridSectionColor}
+          fadeDistance={42}
+          fadeStrength={1.3}
+          infiniteGrid
+        />
+      )}
+
+      {/* Subtle Axis Origin Guides */}
+      <group position={[0, 0.005, 0]}>
+        <Line points={[[-3, 0, 0], [3, 0, 0]]} color="#ef4444" lineWidth={1} transparent opacity={0.35} />
+        <Line points={[[0, 0, -3], [0, 0, 3]]} color="#3b82f6" lineWidth={1} transparent opacity={0.35} />
+      </group>
+
+      {/* Live Alignment Guides during drag */}
+      {alignmentGuides.map((g, idx) => (
+        <Line
+          key={idx}
+          points={g.points}
+          color="#c084fc"
+          lineWidth={1.6}
+          dashed
+          dashSize={0.22}
+          gapSize={0.1}
+        />
+      ))}
+
+      {/* Invisible Ground Raycast Plane */}
+      <mesh
+        rotation={[-Math.PI / 2, 0, 0]}
+        position={[0, -0.005, 0]}
+        receiveShadow
+        onPointerMove={handleGroundPointerMove}
+        onPointerDown={handleGroundPointerDown}
+      >
+        <planeGeometry args={[240, 240]} />
+        <shadowMaterial transparent opacity={theme === 'dark' ? 0.28 : 0.1} />
+      </mesh>
+
+      {/* Render Scene Nodes */}
+      {activeScene.nodes.map((node) => (
+        <Node3DRenderer
+          key={node.id}
+          node={node}
+          isSelected={selectedNodeIds.includes(node.id)}
+          showLabels={activeScene.showLabels}
+          onRegisterObject={(id, obj) => {
+            nodeObjects.current[id] = obj;
+          }}
+          onStartDirectDrag={onStartDirectDrag}
+          onNodeRightDown={onNodeRightDown}
+          onHoverConnectionPoint={(pt) => {
+            if (connectingFrom) setCursorPoint(pt);
+          }}
+        />
+      ))}
+
+      {/* Multi-selection virtual pivot */}
+      <group ref={multiPivotRef} />
+
+      {/* Figma-Style 3D Bounding Box Resize & Rotation Handles */}
+      <SelectionBoundsOverlay
+        selectedNodes={selectedNodes}
+        onHandleDragChange={setIsTransforming}
+      />
+
+      {/* Render Connections */}
+      {activeScene.connections.map((conn) => {
+        const src = activeScene.nodes.find((n) => n.id === conn.sourceId);
+        const dst = activeScene.nodes.find((n) => n.id === conn.targetId);
+        if (src?.visible === false || dst?.visible === false) return null;
+        return (
+          <Connection3DRenderer
+            key={conn.id}
+            connection={conn}
+            nodes={activeScene.nodes}
+            isSelected={selectedConnectionId === conn.id}
+            showLabels={activeScene.showLabels}
+          />
+        );
+      })}
+
+      {/* Live Connection Rubber-Band Preview */}
+      {connectingStartPos && cursorPoint && (
+        <Line
+          points={[
+            connectingStartPos,
+            new THREE.Vector3(
+              (connectingStartPos.x + cursorPoint.x) / 2,
+              Math.max(connectingStartPos.y, cursorPoint.y) + 0.8,
+              (connectingStartPos.z + cursorPoint.z) / 2
+            ),
+            cursorPoint,
+          ]}
+          color="#c084fc"
+          lineWidth={2.5}
+          dashed
+          dashSize={0.22}
+          gapSize={0.12}
+        />
+      )}
+
+      {/* Interactive 3D XYZ Transform Gizmo (Single or Multi-Selection) */}
+      {gizmoTargetObj && gizmoMode && !anySelectedLocked && (
+        <TransformControls
+          object={gizmoTargetObj}
+          mode={gizmoMode}
+          size={0.78}
+          translationSnap={snapActive ? activeScene.gridSize * 0.5 : null}
+          rotationSnap={snapActive ? Math.PI / 12 : null}
+          scaleSnap={snapActive ? 0.1 : null}
+          onMouseDown={() => {
+            setIsTransforming(true);
+            pushHistorySnapshot();
+            if (selectedNodes.length > 1 && multiPivotRef.current) {
+              multiStartSnapshot.current = {
+                pivotPos: multiPivotRef.current.position.clone(),
+                nodes: selectedNodes.map((n) => ({
+                  id: n.id,
+                  position: new THREE.Vector3(...n.position),
+                  rotation: new THREE.Euler(...n.rotation),
+                  scale: new THREE.Vector3(...n.scale),
+                })),
+              };
+            }
+          }}
+          onObjectChange={() => {
+            if (selectedNodes.length > 1) {
+              handleMultiTransformChange();
+            }
+          }}
+          onMouseUp={() => {
+            setIsTransforming(false);
+            if (selectedNodes.length === 1 && singleSelectedId && singleSelectedObj) {
+              updateNode(
+                singleSelectedId,
+                {
+                  position: [
+                    Number(singleSelectedObj.position.x.toFixed(2)),
+                    Number(Math.max(0, singleSelectedObj.position.y).toFixed(2)),
+                    Number(singleSelectedObj.position.z.toFixed(2)),
+                  ],
+                  rotation: [
+                    Number(singleSelectedObj.rotation.x.toFixed(3)),
+                    Number(singleSelectedObj.rotation.y.toFixed(3)),
+                    Number(singleSelectedObj.rotation.z.toFixed(3)),
+                  ],
+                  scale: [
+                    Number(Math.max(0.2, singleSelectedObj.scale.x).toFixed(2)),
+                    Number(Math.max(0.2, singleSelectedObj.scale.y).toFixed(2)),
+                    Number(Math.max(0.2, singleSelectedObj.scale.z).toFixed(2)),
+                  ],
+                },
+                false
+              );
+            } else if (selectedNodes.length > 1) {
+              const updates = selectedNodes
+                .map((n) => {
+                  const obj = nodeObjects.current[n.id];
+                  if (!obj) return null;
+                  return {
+                    id: n.id,
+                    patch: {
+                      position: [
+                        Number(obj.position.x.toFixed(2)),
+                        Number(Math.max(0, obj.position.y).toFixed(2)),
+                        Number(obj.position.z.toFixed(2)),
+                      ] as Vec3,
+                      rotation: [
+                        Number(obj.rotation.x.toFixed(3)),
+                        Number(obj.rotation.y.toFixed(3)),
+                        Number(obj.rotation.z.toFixed(3)),
+                      ] as Vec3,
+                      scale: [
+                        Number(Math.max(0.2, obj.scale.x).toFixed(2)),
+                        Number(Math.max(0.2, obj.scale.y).toFixed(2)),
+                        Number(Math.max(0.2, obj.scale.z).toFixed(2)),
+                      ] as Vec3,
+                    },
+                  };
+                })
+                .filter(Boolean) as Array<{ id: string; patch: Partial<SceneNode> }>;
+              updateNodesBatch(updates, false);
+              multiStartSnapshot.current = null;
+            }
+          }}
+        />
+      )}
+    </>
+  );
+};
+
+export const SceneCanvas: React.FC = () => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const nodeObjects = useRef<Record<string, THREE.Group | null>>({});
+  const marqueeTriggerRef = useRef<((rect: MarqueeRect, additive: boolean) => void) | null>(null);
+  const dropRaycasterRef = useRef<((clientX: number, clientY: number) => Vec3) | null>(null);
+
+  const [isTransforming, setIsTransforming] = useState(false);
+  const [cursorPoint, setCursorPoint] = useState<THREE.Vector3 | null>(null);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [altHeld, setAltHeld] = useState(false);
+  const [isPanningDrag, setIsPanningDrag] = useState(false);
+  const [marqueeBox, setMarqueeBox] = useState<MarqueeRect | null>(null);
+  const [alignmentGuides, setAlignmentGuides] = useState<AlignmentGuide[]>([]);
+
+  const addNode = useWorkspaceStore((s) => s.addNode);
+  const loadAuthFlowTemplate = useWorkspaceStore((s) => s.loadAuthFlowTemplate);
+  const activeProject = useWorkspaceStore((s) => s.getActiveProject());
+  const activeScene = useWorkspaceStore((s) => s.getActiveScene());
+  const cameraMode = useWorkspaceStore((s) => s.cameraMode);
+  const transformMode = useWorkspaceStore((s) => s.transformMode);
+  const isSpaceHandActive = useWorkspaceStore((s) => s.isSpaceHandActive);
+  const connectingFrom = useWorkspaceStore((s) => s.connectingFrom);
+  const cancelConnecting = useWorkspaceStore((s) => s.cancelConnecting);
+  const clearSelection = useWorkspaceStore((s) => s.clearSelection);
+  const updateNodesBatch = useWorkspaceStore((s) => s.updateNodesBatch);
+  const pushHistorySnapshot = useWorkspaceStore((s) => s.pushHistorySnapshot);
+  const setContextMenu = useWorkspaceStore((s) => s.setContextMenu);
+  const selectNode = useWorkspaceStore((s) => s.selectNode);
+
+  const isHandMode = isSpaceHandActive || transformMode === 'hand';
+
+  // Track Alt modifier for snap-bypass and Alt+Orbit
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Alt') setAltHeld(true);
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Alt') setAltHeld(false);
+    };
+    const onBlur = () => setAltHeld(false);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, []);
+
+  // Right-click tracking so Orbit drag (>5px) does NOT trigger context menu
+  const rightDownRef = useRef<{ x: number; y: number; nodeId?: string } | null>(null);
+
+  const handleNodeRightDown = useCallback((nodeId: string, e: ThreeEvent<PointerEvent>) => {
+    rightDownRef.current = { x: e.clientX, y: e.clientY, nodeId };
+  }, []);
+
+  const handleContainerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    setContextMenu(null);
+    if (isHandMode && e.button === 0) {
+      setIsPanningDrag(true);
+    }
+    if (e.button === 2 && !rightDownRef.current) {
+      rightDownRef.current = { x: e.clientX, y: e.clientY };
+    }
+  };
+
+  const handleContainerPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    setIsPanningDrag(false);
+    if (e.button === 2 && rightDownRef.current) {
+      const dist = Math.hypot(e.clientX - rightDownRef.current.x, e.clientY - rightDownRef.current.y);
+      const targetNodeId = rightDownRef.current.nodeId;
+      rightDownRef.current = null;
+      if (dist < 5) {
+        if (targetNodeId) {
+          const state = useWorkspaceStore.getState();
+          if (!state.selectedNodeIds.includes(targetNodeId)) {
+            selectNode(targetNodeId, false);
+          }
+          setContextMenu({
+            x: e.clientX,
+            y: e.clientY,
+            targetKind: 'node',
+            targetId: targetNodeId,
+          });
+        } else {
+          setContextMenu({
+            x: e.clientX,
+            y: e.clientY,
+            targetKind: 'canvas',
+          });
+        }
+      }
+    }
+  };
+
+  // Empty Ground PointerDown -> Marquee selection or Deselect
+  const handleEmptyGroundPointerDown = useCallback(
+    (e: ThreeEvent<PointerEvent>) => {
+      if (e.button !== 0 || isHandMode || altHeld || isTransforming) return;
+      if (!containerRef.current) return;
+      const rect = containerRef.current.getBoundingClientRect();
+      const startX = e.clientX - rect.left;
+      const startY = e.clientY - rect.top;
+      const additive = e.shiftKey;
+      let dragging = false;
+
+      const onMove = (ev: PointerEvent) => {
+        const curX = ev.clientX - rect.left;
+        const curY = ev.clientY - rect.top;
+        if (!dragging && Math.hypot(curX - startX, curY - startY) > 5) {
+          dragging = true;
+        }
+        if (dragging) {
+          setMarqueeBox({
+            x: Math.min(startX, curX),
+            y: Math.min(startY, curY),
+            w: Math.abs(curX - startX),
+            h: Math.abs(curY - startY),
+          });
+        }
+      };
+
+      const onUp = (ev: PointerEvent) => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        if (dragging) {
+          const curX = ev.clientX - rect.left;
+          const curY = ev.clientY - rect.top;
+          const finalRect: MarqueeRect = {
+            x: Math.min(startX, curX),
+            y: Math.min(startY, curY),
+            w: Math.abs(curX - startX),
+            h: Math.abs(curY - startY),
+          };
+          setMarqueeBox(null);
+          marqueeTriggerRef.current?.(finalRect, additive);
+        } else if (!additive) {
+          clearSelection();
+        }
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    },
+    [altHeld, clearSelection, isHandMode, isTransforming]
+  );
+
+  // Direct XZ Node Dragging in Select Mode with Grid Snap + Alignment Guides
+  const handleStartDirectDrag = useCallback(
+    (primaryNodeId: string, e: ThreeEvent<PointerEvent>) => {
+      const startScreen = { x: e.clientX, y: e.clientY };
+      const startPoint = e.point.clone();
+      let started = false;
+
+      const initialState = useWorkspaceStore.getState();
+      const scene = initialState.getActiveScene();
+      const dragIds = initialState.selectedNodeIds.includes(primaryNodeId)
+        ? initialState.selectedNodeIds
+        : [primaryNodeId];
+      const draggedNodes = scene.nodes.filter((n) => dragIds.includes(n.id) && !n.locked);
+      if (draggedNodes.length === 0) return;
+
+      const primaryOrig = draggedNodes.find((n) => n.id === primaryNodeId) ?? draggedNodes[0];
+      const otherNodes = scene.nodes.filter(
+        (n) => !dragIds.includes(n.id) && n.visible !== false
+      );
+      const origPositions = new Map(draggedNodes.map((n) => [n.id, [...n.position] as Vec3]));
+
+      const onMove = (ev: PointerEvent) => {
+        if (!started && Math.hypot(ev.clientX - startScreen.x, ev.clientY - startScreen.y) < 4) {
+          return;
+        }
+        if (!started) {
+          started = true;
+          setIsTransforming(true);
+          pushHistorySnapshot();
+        }
+        const hit = dropRaycasterRef.current?.(ev.clientX, ev.clientY);
+        if (!hit) return;
+
+        let dx = hit[0] - startPoint.x;
+        let dz = hit[2] - startPoint.z;
+
+        const targetPrimaryX = primaryOrig.position[0] + dx;
+        const targetPrimaryZ = primaryOrig.position[2] + dz;
+
+        let snappedX = targetPrimaryX;
+        let snappedZ = targetPrimaryZ;
+        const snapEnabled = scene.snapToGrid && !ev.altKey;
+        if (snapEnabled) {
+          const step = scene.gridSize * 0.5;
+          snappedX = Math.round(targetPrimaryX / step) * step;
+          snappedZ = Math.round(targetPrimaryZ / step) * step;
+        }
+
+        // Figma-style Alignment Guides (snap within 0.22m to nearby nodes' X or Z)
+        const guides: AlignmentGuide[] = [];
+        if (!ev.altKey) {
+          let bestXMatch: SceneNode | null = null;
+          let bestXDist = 0.22;
+          let bestZMatch: SceneNode | null = null;
+          let bestZDist = 0.22;
+
+          for (const other of otherNodes) {
+            const distX = Math.abs(other.position[0] - snappedX);
+            if (distX < bestXDist) {
+              bestXDist = distX;
+              bestXMatch = other;
+            }
+            const distZ = Math.abs(other.position[2] - snappedZ);
+            if (distZ < bestZDist) {
+              bestZDist = distZ;
+              bestZMatch = other;
+            }
+          }
+
+          if (bestXMatch) {
+            snappedX = bestXMatch.position[0];
+            guides.push({
+              points: [
+                [snappedX, 0.03, Math.min(snappedZ, bestXMatch.position[2]) - 1],
+                [snappedX, 0.03, Math.max(snappedZ, bestXMatch.position[2]) + 1],
+              ],
+            });
+          }
+          if (bestZMatch) {
+            snappedZ = bestZMatch.position[2];
+            guides.push({
+              points: [
+                [Math.min(snappedX, bestZMatch.position[0]) - 1, 0.03, snappedZ],
+                [Math.max(snappedX, bestZMatch.position[0]) + 1, 0.03, snappedZ],
+              ],
+            });
+          }
+        }
+        setAlignmentGuides(guides);
+
+        dx = snappedX - primaryOrig.position[0];
+        dz = snappedZ - primaryOrig.position[2];
+
+        const updates = draggedNodes.map((dn) => {
+          const orig = origPositions.get(dn.id)!;
+          return {
+            id: dn.id,
+            patch: {
+              position: [
+                Number((orig[0] + dx).toFixed(2)),
+                orig[1],
+                Number((orig[2] + dz).toFixed(2)),
+              ] as Vec3,
+            },
+          };
+        });
+        updateNodesBatch(updates, false);
+      };
+
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        setIsTransforming(false);
+        setAlignmentGuides([]);
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    },
+    [pushHistorySnapshot, updateNodesBatch]
+  );
+
+  const handleDrop = useCallback(
+    (e: React.DragEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      setIsDragOver(false);
+      const raw = e.dataTransfer.getData('application/nexus-component');
+      if (!raw || !containerRef.current) return;
+
+      try {
+        const payload = JSON.parse(raw) as {
+          type: ComponentType;
+          templateId?: string;
+        };
+        const dropPos: Vec3 = dropRaycasterRef.current
+          ? dropRaycasterRef.current(e.clientX, e.clientY)
+          : [0, 0, 0];
+
+        const tpl: ComponentTemplate | undefined = payload.templateId
+          ? activeProject.componentTemplates.find((t) => t.id === payload.templateId)
+          : undefined;
+        addNode(payload.type, dropPos, tpl);
+      } catch {
+        // Ignore invalid drop data
+      }
+    },
+    [activeProject.componentTemplates, addNode]
+  );
+
+  const cursorStyle = isHandMode
+    ? isPanningDrag
+      ? 'grabbing'
+      : 'grab'
+    : transformMode === 'connect'
+    ? 'crosshair'
+    : 'default';
+
+  return (
+    <div
+      ref={containerRef}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setIsDragOver(true);
+      }}
+      onDragLeave={() => setIsDragOver(false)}
+      onDrop={handleDrop}
+      onPointerDown={handleContainerPointerDown}
+      onPointerUp={handleContainerPointerUp}
+      onContextMenu={(e) => e.preventDefault()}
+      className="relative z-0 w-full h-full overflow-hidden rounded-[9px] select-none"
+      style={{
+        isolation: 'isolate',
+        cursor: cursorStyle,
+        background: `radial-gradient(circle at 50% 48%, var(--bg-canvas-radial) 0%, var(--bg-canvas) 75%)`,
+        border: `1px solid ${isDragOver ? 'var(--accent-primary)' : 'var(--border-subtle)'}`,
+      }}
+    >
+      <Canvas
+        shadows
+        dpr={[1, 2]}
+        key={cameraMode}
+        gl={{ antialias: true, preserveDrawingBuffer: true }}
+      >
+        <SceneController
+          containerRef={containerRef}
+          nodeObjects={nodeObjects}
+          isTransforming={isTransforming}
+          setIsTransforming={setIsTransforming}
+          cursorPoint={cursorPoint}
+          setCursorPoint={setCursorPoint}
+          altHeld={altHeld}
+          marqueeTriggerRef={marqueeTriggerRef}
+          dropRaycasterRef={dropRaycasterRef}
+          onStartDirectDrag={handleStartDirectDrag}
+          onNodeRightDown={handleNodeRightDown}
+          onEmptyGroundPointerDown={handleEmptyGroundPointerDown}
+          alignmentGuides={alignmentGuides}
+        />
+      </Canvas>
+
+      {/* 2D Figma-style Selection Marquee Overlay */}
+      {marqueeBox && (
+        <div
+          className="pointer-events-none absolute z-30"
+          style={{
+            left: marqueeBox.x,
+            top: marqueeBox.y,
+            width: marqueeBox.w,
+            height: marqueeBox.h,
+            background: 'rgba(139, 92, 246, 0.14)',
+            border: '1.5px solid #a78bfa',
+            borderRadius: '2px',
+          }}
+        />
+      )}
+
+      {/* Hand Tool / Space Pan Indicator */}
+      {isHandMode && (
+        <div
+          className="pointer-events-none absolute top-3 left-3 z-20 px-2.5 py-1 rounded-full text-[11px] font-bold"
+          style={{
+            background: 'var(--bg-card)',
+            border: '1px solid var(--accent-primary)',
+            color: 'var(--accent-secondary)',
+          }}
+        >
+          ✋ Hand Pan {isSpaceHandActive ? '(Release Space to exit)' : '(H)'}
+        </div>
+      )}
+
+      {/* Alt Snap Bypass Indicator */}
+      {altHeld && !isHandMode && (
+        <div
+          className="pointer-events-none absolute top-3 left-3 z-20 px-2.5 py-1 rounded-full text-[11px] font-bold"
+          style={{
+            background: 'var(--bg-card)',
+            border: '1px solid var(--border-strong)',
+            color: 'var(--text-secondary)',
+          }}
+        >
+          Alt: Snap Disabled / Orbit Ready
+        </div>
+      )}
+
+      {/* Active Connect Mode Banner */}
+      {connectingFrom && (
+        <div
+          className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-1.5 rounded-full text-[11.5px] font-semibold"
+          style={{
+            background: 'var(--bg-card)',
+            border: '1.5px solid var(--accent-primary)',
+            boxShadow: 'var(--shadow-tactile)',
+            color: 'var(--text-primary)',
+          }}
+        >
+          <span className="w-2 h-2 rounded-full bg-purple-400 animate-pulse" />
+          Click any destination component or port to connect
+          <button
+            onClick={cancelConnecting}
+            className="ml-1 px-1.5 py-0.5 rounded text-[10.5px] font-bold"
+            style={{ background: 'var(--bg-pill)', border: '1px solid var(--border-subtle)' }}
+          >
+            ESC
+          </button>
+        </div>
+      )}
+
+      {/* Subtle Bottom-Right Viewport Controls Hint */}
+      <div
+        className="pointer-events-none hidden md:flex items-center gap-2 absolute bottom-2 right-2.5 z-10 px-2 py-0.5 rounded text-[10px]"
+        style={{
+          background: 'rgba(20,19,18,0.65)',
+          color: 'var(--text-muted)',
+          border: '1px solid var(--border-subtle)',
+        }}
+      >
+        <span>Drag empty: Marquee</span>
+        <span>·</span>
+        <span>Right-drag / Alt+drag: Orbit</span>
+        <span>·</span>
+        <span>Space+drag: Pan</span>
+        <span>·</span>
+        <span>Right-click: Menu</span>
+      </div>
+
+      {/* Helpful Empty State Overlay (non-blocking for drag-drop) */}
+      {activeScene.nodes.length === 0 && (
+        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center p-4 text-center">
+          <div
+            className="pointer-events-auto max-w-md rounded-xl px-5 py-4"
+            style={{
+              background: 'var(--bg-card)',
+              border: '1px solid var(--border-strong)',
+              boxShadow: 'var(--shadow-panel)',
+            }}
+          >
+            <div
+              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider mb-2"
+              style={{
+                background: 'var(--bg-accent-soft)',
+                color: 'var(--accent-secondary)',
+                border: '1px solid var(--border-accent)',
+              }}
+            >
+              Blank 3D Engineering Canvas
+            </div>
+            <h3 className="text-[14px] font-bold mb-1" style={{ color: 'var(--text-primary)' }}>
+              Start Building From Scratch
+            </h3>
+            <p className="text-[11.5px] leading-relaxed mb-3" style={{ color: 'var(--text-secondary)' }}>
+              Drag any 3D component from the left library onto the grid, or quick-spawn nodes below.
+              Drag to marquee, Space+drag to pan, Right-drag to orbit, and connect ports in 3D.
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-1.5 mb-2.5">
+              <button
+                onClick={() => loadAuthFlowTemplate(false)}
+                className="tactile-btn px-3 py-1.5 rounded-[8px] text-[11.5px] font-bold"
+                style={{
+                  background: 'var(--bg-accent-soft)',
+                  border: '1.5px solid var(--border-accent)',
+                  color: 'var(--accent-secondary)',
+                }}
+              >
+                ✨ Load Auth & Onboarding Template
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-1.5">
+              {(
+                [
+                  ['user_group', '+ User Group'],
+                  ['server', '+ Multi-Layer Server'],
+                  ['api_gateway', '+ API Gateway'],
+                  ['postgresql', '+ Database'],
+                  ['custom_shape', '+ Custom 3D'],
+                ] as Array<[ComponentType, string]>
+              ).map(([t, label]) => (
+                <button
+                  key={t}
+                  onClick={() => addNode(t)}
+                  className="tactile-btn px-2.5 py-1 rounded-[7px] text-[11px] font-semibold"
+                  style={{
+                    background: 'var(--bg-pill)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

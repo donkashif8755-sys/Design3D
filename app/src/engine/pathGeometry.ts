@@ -1,0 +1,145 @@
+import * as THREE from 'three';
+import { EasingType, PathGeometryType, SceneNode, Vec3 } from '../types/workspace';
+
+export function getPortWorldPosition(node: SceneNode, portId: string): THREE.Vector3 {
+  const port = node.ports.find((p) => p.id === portId) ?? node.ports[0];
+  const local = port ? new THREE.Vector3(...port.localOffset) : new THREE.Vector3(0, 0.4, 0);
+
+  // Apply node scale, Euler rotation, and world position
+  local.multiply(new THREE.Vector3(...node.scale));
+  local.applyEuler(new THREE.Euler(node.rotation[0], node.rotation[1], node.rotation[2], 'XYZ'));
+  local.add(new THREE.Vector3(...node.position));
+  return local;
+}
+
+export function findClosestPortId(node: SceneNode, worldPoint: THREE.Vector3): string {
+  if (!node.ports || node.ports.length === 0) return 'south';
+  let bestId = node.ports[0].id;
+  let bestDistSq = Infinity;
+  for (const p of node.ports) {
+    const pos = getPortWorldPosition(node, p.id);
+    const dSq = pos.distanceToSquared(worldPoint);
+    if (dSq < bestDistSq) {
+      bestDistSq = dSq;
+      bestId = p.id;
+    }
+  }
+  return bestId;
+}
+
+export function applyEasing(t: number, easing: EasingType): number {
+  const x = Math.max(0, Math.min(1, t));
+  switch (easing) {
+    case 'easeIn':
+      return x * x;
+    case 'easeOut':
+      return 1 - (1 - x) * (1 - x);
+    case 'easeInOut':
+      return x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2;
+    case 'bounce': {
+      const n1 = 7.5625;
+      const d1 = 2.75;
+      if (x < 1 / d1) return n1 * x * x;
+      if (x < 2 / d1) {
+        const y = x - 1.5 / d1;
+        return n1 * y * y + 0.75;
+      }
+      if (x < 2.5 / d1) {
+        const y = x - 2.25 / d1;
+        return n1 * y * y + 0.9375;
+      }
+      const y = x - 2.625 / d1;
+      return n1 * y * y + 0.984375;
+    }
+    case 'pulse':
+      return 0.5 - 0.5 * Math.cos(x * Math.PI);
+    case 'linear':
+    default:
+      return x;
+  }
+}
+
+export interface ComputedPath {
+  points: THREE.Vector3[];
+  curve: THREE.Curve<THREE.Vector3>;
+}
+
+/**
+ * Computes a 3D path curve between start and end world positions supporting
+ * straight, curved, bezier, and multi-bend topologies with custom control points,
+ * path height, and perpendicular parallel lane offsets.
+ */
+export function buildConnectionPath(
+  start: THREE.Vector3,
+  end: THREE.Vector3,
+  pathGeometry: PathGeometryType,
+  pathHeight: number,
+  parallelOffset: number,
+  controlPoints: Vec3[]
+): ComputedPath {
+  const dir = new THREE.Vector3().subVectors(end, start);
+  const len = Math.max(0.001, dir.length());
+  // Perpendicular vector on XZ plane for parallel lanes
+  const perp = new THREE.Vector3(-dir.z, 0, dir.x);
+  if (perp.lengthSq() < 1e-6) {
+    perp.set(1, 0, 0);
+  } else {
+    perp.normalize();
+  }
+
+  const offsetVec = perp.clone().multiplyScalar(parallelOffset);
+  const p0 = start.clone().add(offsetVec);
+  const pEnd = end.clone().add(offsetVec);
+
+  if (pathGeometry === 'straight') {
+    const mid = new THREE.Vector3().lerpVectors(p0, pEnd, 0.5);
+    mid.y += pathHeight * 0.15;
+    const curve = new THREE.LineCurve3(p0, pEnd);
+    return {
+      points: curve.getPoints(24),
+      curve,
+    };
+  }
+
+  if (pathGeometry === 'curved') {
+    const mid = new THREE.Vector3().lerpVectors(p0, pEnd, 0.5);
+    mid.y += pathHeight + Math.min(1.5, len * 0.12);
+    if (controlPoints[0]) {
+      mid.add(new THREE.Vector3(...controlPoints[0]));
+    }
+    const curve = new THREE.QuadraticBezierCurve3(p0, mid, pEnd);
+    return {
+      points: curve.getPoints(48),
+      curve,
+    };
+  }
+
+  if (pathGeometry === 'bezier') {
+    const cp1 = new THREE.Vector3().lerpVectors(p0, pEnd, 0.28);
+    const cp2 = new THREE.Vector3().lerpVectors(p0, pEnd, 0.72);
+    cp1.y += pathHeight;
+    cp2.y += pathHeight;
+    if (controlPoints[0]) cp1.add(new THREE.Vector3(...controlPoints[0]));
+    if (controlPoints[1]) cp2.add(new THREE.Vector3(...controlPoints[1]));
+    const curve = new THREE.CubicBezierCurve3(p0, cp1, cp2, pEnd);
+    return {
+      points: curve.getPoints(56),
+      curve,
+    };
+  }
+
+  // multi_bend: crisp rounded orthogonal/routed waypoints
+  const liftY = Math.max(p0.y, pEnd.y) + pathHeight;
+  const wp1 = new THREE.Vector3(p0.x, liftY, p0.z);
+  const mid = new THREE.Vector3().lerpVectors(p0, pEnd, 0.5);
+  mid.y = liftY;
+  if (controlPoints[0]) mid.add(new THREE.Vector3(...controlPoints[0]));
+  const wp2 = new THREE.Vector3(pEnd.x, liftY, pEnd.z);
+  if (controlPoints[1]) wp2.add(new THREE.Vector3(...controlPoints[1]));
+
+  const curve = new THREE.CatmullRomCurve3([p0, wp1, mid, wp2, pEnd], false, 'catmullrom', 0.25);
+  return {
+    points: curve.getPoints(64),
+    curve,
+  };
+}
