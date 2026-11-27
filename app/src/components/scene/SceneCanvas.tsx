@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { Canvas, ThreeEvent, useFrame, useThree } from '@react-three/fiber';
 import {
@@ -12,6 +12,7 @@ import {
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import {
+  CameraMode,
   CameraPreset,
   ComponentTemplate,
   ComponentType,
@@ -22,6 +23,17 @@ import { Node3DRenderer } from './Node3DRenderer';
 import { Connection3DRenderer } from './Connection3DRenderer';
 import { SelectionBoundsOverlay, getNodeWorldBox } from './SelectionBounds3D';
 import { getPortWorldPosition } from '../../engine/pathGeometry';
+import { LabelLayoutContext, RegisteredLabelEntry } from './LabelLayoutContext';
+import {
+  LabelLayoutCandidate,
+  ScreenRect,
+  computeZoomLabelScale,
+  estimateLabelSizePx,
+  getNodeScreenFootprint,
+  projectPointToScreen,
+  registerActiveViewportProvider,
+  resolveFixedAnchorLabelVisibility,
+} from '../../engine/labelLayout';
 
 const PRESET_POSITIONS: Record<CameraPreset, Vec3> = {
   isometric: [11.2, 9.4, 11.2],
@@ -51,12 +63,22 @@ interface SceneControllerProps {
   setCursorPoint: (p: THREE.Vector3 | null) => void;
   altHeld: boolean;
   marqueeTriggerRef: React.MutableRefObject<((rect: MarqueeRect, additive: boolean) => void) | null>;
-  dropRaycasterRef: React.MutableRefObject<((clientX: number, clientY: number) => Vec3) | null>;
+  dropRaycasterRef: React.MutableRefObject<((clientX: number, clientY: number, planeY?: number) => Vec3 | null) | null>;
   onStartDirectDrag: (nodeId: string, e: ThreeEvent<PointerEvent>) => void;
   onNodeRightDown: (nodeId: string, e: ThreeEvent<PointerEvent>) => void;
   onEmptyGroundPointerDown: (e: ThreeEvent<PointerEvent>) => void;
   alignmentGuides: AlignmentGuide[];
 }
+
+const TimelineClockDriver: React.FC = () => {
+  const advanceTime = useWorkspaceStore((s) => s.advanceTime);
+  // Run at priority -1 so the authoritative timeline clock advances strictly
+  // before priority-0 node/connection useFrame renderers in the same frame.
+  useFrame((_, delta) => {
+    advanceTime(delta);
+  }, -1);
+  return null;
+};
 
 const SceneController: React.FC<SceneControllerProps> = ({
   containerRef,
@@ -75,44 +97,141 @@ const SceneController: React.FC<SceneControllerProps> = ({
 }) => {
   const orbitRef = useRef<OrbitControlsImpl>(null);
   const multiPivotRef = useRef<THREE.Group>(null);
-  const { camera, gl } = useThree();
+  const labelRegistryRef = useRef<Map<string, RegisteredLabelEntry>>(new Map());
+  const [isLabelInteracting, setIsLabelInteracting] = useState(false);
+  const { camera, gl, size } = useThree();
+
+  const labelLayoutCtx = useMemo(
+    () => ({
+      registerLabel: (entry: RegisteredLabelEntry) => {
+        labelRegistryRef.current.set(entry.key, entry);
+      },
+      unregisterLabel: (key: string) => {
+        labelRegistryRef.current.delete(key);
+      },
+      setLabelInteracting: (interacting: boolean) => {
+        setIsLabelInteracting(interacting);
+      },
+    }),
+    []
+  );
+
+  useEffect(() => {
+    registerActiveViewportProvider(() => ({
+      camera,
+      width: Math.max(1, size.width),
+      height: Math.max(1, size.height),
+    }));
+    return () => registerActiveViewportProvider(null);
+  }, [camera, size.width, size.height]);
 
   const activeScene = useWorkspaceStore((s) => s.getActiveScene());
   const selectedNodeIds = useWorkspaceStore((s) => s.selectedNodeIds);
   const selectedConnectionId = useWorkspaceStore((s) => s.selectedConnectionId);
   const transformMode = useWorkspaceStore((s) => s.transformMode);
   const isSpaceHandActive = useWorkspaceStore((s) => s.isSpaceHandActive);
+  const isEditingText = useWorkspaceStore((s) => s.isEditingText);
+  const isPresenting = useWorkspaceStore((s) => s.isPresenting);
+  const presentAutoOrbit = useWorkspaceStore((s) => s.presentAutoOrbit);
   const cameraMode = useWorkspaceStore((s) => s.cameraMode);
   const cameraPreset = useWorkspaceStore((s) => s.cameraPreset);
   const cameraTrigger = useWorkspaceStore((s) => s.cameraTrigger);
   const cameraCommand = useWorkspaceStore((s) => s.cameraCommand);
+  const clearCameraCommand = useWorkspaceStore((s) => s.clearCameraCommand);
+  const selectConnection = useWorkspaceStore((s) => s.selectConnection);
   const connectingFrom = useWorkspaceStore((s) => s.connectingFrom);
   const cancelConnecting = useWorkspaceStore((s) => s.cancelConnecting);
+  const placeTextNode = useWorkspaceStore((s) => s.placeTextNode);
+  const place2DTextNode = useWorkspaceStore((s) => s.place2DTextNode);
   const setSelectedNodes = useWorkspaceStore((s) => s.setSelectedNodes);
   const updateNode = useWorkspaceStore((s) => s.updateNode);
   const updateNodesBatch = useWorkspaceStore((s) => s.updateNodesBatch);
   const pushHistorySnapshot = useWorkspaceStore((s) => s.pushHistorySnapshot);
-  const advanceTime = useWorkspaceStore((s) => s.advanceTime);
   const theme = useWorkspaceStore((s) => s.theme);
 
   const transitionPos = useRef<THREE.Vector3 | null>(null);
   const transitionTarget = useRef<THREE.Vector3 | null>(null);
+  const lastHandledCmdNonceRef = useRef<number>(0);
+  const lastHandledPresetKeyRef = useRef<string>(`${cameraPreset}:${cameraTrigger}`);
+  const lastPathClickRef = useRef<{ x: number; y: number } | null>(null);
+  const viewportHeightRef = useRef<number>(Math.max(200, size.height || 600));
+  viewportHeightRef.current = Math.max(200, size.height || 600);
+  const syncedModeRef = useRef<CameraMode>(cameraMode);
+  const lastCamPoseRef = useRef<{
+    pos: THREE.Vector3;
+    target: THREE.Vector3;
+    orthoZoom: number;
+  }>({
+    pos: new THREE.Vector3(11.2, 9.4, 11.2),
+    target: new THREE.Vector3(0, 0, 0),
+    orthoZoom: 42,
+  });
 
   const isHandMode = isSpaceHandActive || transformMode === 'hand';
 
-  // Camera Preset Transitions
+  // Preserve camera position, orbit target, and zoom ONLY across Persp <-> Ortho mode switches
+  useLayoutEffect(() => {
+    if (syncedModeRef.current === cameraMode) return;
+    const cameraMatchesMode =
+      (cameraMode === 'orthographic' && camera instanceof THREE.OrthographicCamera) ||
+      (cameraMode === 'perspective' && camera instanceof THREE.PerspectiveCamera);
+    if (!cameraMatchesMode) return;
+
+    const prev = lastCamPoseRef.current;
+    const target = prev.target.clone();
+    const offset = prev.pos.clone().sub(target);
+    if (offset.lengthSq() < 0.001) offset.set(11.2, 9.4, 11.2);
+    const tanHalfFov = Math.tan(THREE.MathUtils.degToRad(42) / 2);
+    const vh = viewportHeightRef.current;
+
+    if (camera instanceof THREE.OrthographicCamera) {
+      const dist = Math.max(2, offset.length());
+      const zoom = Math.max(10, Math.min(180, vh / (2 * dist * tanHalfFov)));
+      camera.position.copy(prev.pos);
+      camera.zoom = zoom;
+      camera.updateProjectionMatrix();
+    } else {
+      const dist = Math.max(2, Math.min(75, vh / (2 * Math.max(10, prev.orthoZoom) * tanHalfFov)));
+      camera.position.copy(target).add(offset.normalize().multiplyScalar(dist));
+      camera.updateProjectionMatrix();
+    }
+
+    if (orbitRef.current) {
+      orbitRef.current.target.copy(target);
+      orbitRef.current.update();
+    }
+
+    syncedModeRef.current = cameraMode;
+    lastCamPoseRef.current = {
+      pos: camera.position.clone(),
+      target,
+      orthoZoom: camera instanceof THREE.OrthographicCamera ? camera.zoom : prev.orthoZoom,
+    };
+  }, [cameraMode, camera]);
+
+  // Camera Preset Transitions (only run when preset or trigger genuinely changes)
   useEffect(() => {
+    const key = `${cameraPreset}:${cameraTrigger}`;
+    if (key === lastHandledPresetKeyRef.current) return;
+    lastHandledPresetKeyRef.current = key;
     if (cameraPreset !== 'free') {
       const targetPos = PRESET_POSITIONS[cameraPreset];
       transitionPos.current = new THREE.Vector3(...targetPos);
       transitionTarget.current = new THREE.Vector3(0, 0.3, 0);
     }
-  }, [cameraPreset, cameraTrigger, cameraMode]);
+  }, [cameraPreset, cameraTrigger]);
 
-  // Camera Commands: Fit Scene (Shift+1), Focus Selection (Shift+2), Zoom In/Out (Ctrl +/-)
+  // Camera Commands: one-time execution for Fit (Shift+1), Focus (Shift+2), Zoom In/Out, Reset
   useEffect(() => {
     if (!cameraCommand || !orbitRef.current) return;
+    if (cameraCommand.nonce === lastHandledCmdNonceRef.current) return;
+    lastHandledCmdNonceRef.current = cameraCommand.nonce;
     const cmd = cameraCommand.type;
+    clearCameraCommand();
+
+    const storeState = useWorkspaceStore.getState();
+    const sceneNodes = storeState.getActiveScene().nodes;
+    const selIds = storeState.selectedNodeIds;
 
     if (cmd === 'zoomIn' || cmd === 'zoomOut') {
       const factor = cmd === 'zoomIn' ? 0.8 : 1.25;
@@ -138,9 +257,9 @@ const SceneController: React.FC<SceneControllerProps> = ({
 
     // Fit or Focus
     const targetNodes =
-      cmd === 'focus' && selectedNodeIds.length > 0
-        ? activeScene.nodes.filter((n) => selectedNodeIds.includes(n.id) && n.visible !== false)
-        : activeScene.nodes.filter((n) => n.visible !== false);
+      cmd === 'focus' && selIds.length > 0
+        ? sceneNodes.filter((n) => selIds.includes(n.id) && n.visible !== false)
+        : sceneNodes.filter((n) => n.visible !== false);
 
     if (targetNodes.length === 0) {
       transitionPos.current = new THREE.Vector3(...PRESET_POSITIONS.isometric);
@@ -166,7 +285,7 @@ const SceneController: React.FC<SceneControllerProps> = ({
       camera.zoom = Math.max(16, Math.min(120, 220 / Math.max(1.5, radius)));
       camera.updateProjectionMatrix();
     }
-  }, [cameraCommand, activeScene.nodes, selectedNodeIds, camera]);
+  }, [cameraCommand, camera, clearCameraCommand]);
 
   // Register 2D Marquee Projection Callback
   useEffect(() => {
@@ -205,9 +324,9 @@ const SceneController: React.FC<SceneControllerProps> = ({
     };
   }, [activeScene.nodes, camera, containerRef, marqueeTriggerRef, selectedNodeIds, setSelectedNodes]);
 
-  // Register Ground Raycaster for Drag-and-Drop Spawning
+  // Register Horizontal Plane Raycaster for Drag-and-Drop (y=0) and Direct XZ Drag (y=startPoint.y)
   useEffect(() => {
-    dropRaycasterRef.current = (clientX: number, clientY: number): Vec3 => {
+    dropRaycasterRef.current = (clientX: number, clientY: number, planeY = 0): Vec3 | null => {
       const rect = gl.domElement.getBoundingClientRect();
       const ndc = new THREE.Vector2(
         ((clientX - rect.left) / rect.width) * 2 - 1,
@@ -215,13 +334,13 @@ const SceneController: React.FC<SceneControllerProps> = ({
       );
       const raycaster = new THREE.Raycaster();
       raycaster.setFromCamera(ndc, camera);
-      const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+      const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -planeY);
       const out = new THREE.Vector3();
       const hit = raycaster.ray.intersectPlane(plane, out);
       if (hit) {
-        return [Number(out.x.toFixed(2)), 0, Number(out.z.toFixed(2))];
+        return [Number(out.x.toFixed(2)), Number(planeY.toFixed(2)), Number(out.z.toFixed(2))];
       }
-      return [0, 0, 0];
+      return null;
     };
   }, [camera, dropRaycasterRef, gl.domElement]);
 
@@ -229,6 +348,9 @@ const SceneController: React.FC<SceneControllerProps> = ({
   useEffect(() => {
     const dom = gl.domElement;
     const onWheel = (e: WheelEvent) => {
+      // Any user wheel zoom cancels any running camera transition
+      transitionPos.current = null;
+      transitionTarget.current = null;
       if (!(e.ctrlKey || e.metaKey) || !orbitRef.current) return;
       e.preventDefault();
       e.stopPropagation();
@@ -249,7 +371,16 @@ const SceneController: React.FC<SceneControllerProps> = ({
   }, [camera, gl.domElement]);
 
   useFrame((_, delta) => {
-    advanceTime(delta);
+    const cameraMatchesMode =
+      (cameraMode === 'orthographic' && camera instanceof THREE.OrthographicCamera) ||
+      (cameraMode === 'perspective' && camera instanceof THREE.PerspectiveCamera);
+    if (syncedModeRef.current === cameraMode && cameraMatchesMode && orbitRef.current) {
+      lastCamPoseRef.current = {
+        pos: camera.position.clone(),
+        target: orbitRef.current.target.clone(),
+        orthoZoom: camera instanceof THREE.OrthographicCamera ? camera.zoom : lastCamPoseRef.current.orthoZoom,
+      };
+    }
 
     if (transitionPos.current && transitionTarget.current && orbitRef.current) {
       const k = Math.min(1, delta * 8);
@@ -264,6 +395,68 @@ const SceneController: React.FC<SceneControllerProps> = ({
         transitionTarget.current = null;
       }
     }
+
+    // Live zoom scaling & screen-space overlap resolution across all active labels
+    if (labelRegistryRef.current.size > 0 && size.width > 0 && size.height > 0) {
+      camera.updateMatrixWorld();
+      const vw = size.width;
+      const vh = size.height;
+      const isOrtho = camera instanceof THREE.OrthographicCamera;
+      const orthoZoom = isOrtho ? camera.zoom : 42;
+
+      const footprints = activeScene.nodes
+        .filter((n) => n.visible !== false)
+        .map((n) => getNodeScreenFootprint(n, camera, vw, vh))
+        .filter((x): x is ScreenRect & { nodeId: string } => x !== null);
+
+      const candidates: LabelLayoutCandidate[] = [];
+      const scales: Record<string, number> = {};
+      const entries = Array.from(labelRegistryRef.current.values());
+
+      for (const entry of entries) {
+        const el = entry.elRef.current;
+        const screen = projectPointToScreen(entry.labelWorldPos, camera, vw, vh);
+        if (!screen.visible) {
+          if (el) {
+            el.style.visibility = 'hidden';
+            el.style.pointerEvents = 'none';
+          }
+          continue;
+        }
+        const dist = camera.position.distanceTo(
+          new THREE.Vector3(entry.labelWorldPos[0], entry.labelWorldPos[1], entry.labelWorldPos[2])
+        );
+        const zoomScale = computeZoomLabelScale(dist, isOrtho, orthoZoom);
+        scales[entry.key] = zoomScale;
+        const est = estimateLabelSizePx(entry.text, entry.style, zoomScale);
+        candidates.push({
+          key: entry.key,
+          kind: entry.kind,
+          nodeId: entry.nodeId,
+          screenX: screen.x,
+          screenY: screen.y,
+          width: est.width,
+          height: est.height,
+          selected: entry.selected,
+          hovered: entry.hovered,
+          editing: entry.editing,
+          manuallyPositioned: entry.manuallyPositioned,
+          zoomScale,
+        });
+      }
+
+      const resolved = resolveFixedAnchorLabelVisibility(candidates, footprints);
+      for (const entry of entries) {
+        const el = entry.elRef.current;
+        if (!el) continue;
+        const res = resolved[entry.key];
+        const scale = scales[entry.key];
+        if (!res || scale === undefined) continue;
+        el.style.transform = `scale(${scale.toFixed(3)})`;
+        el.style.visibility = res.hiddenByCrowding ? 'hidden' : 'visible';
+        el.style.pointerEvents = res.hiddenByCrowding ? 'none' : 'auto';
+      }
+    }
   });
 
   // Selected Nodes & Multi-Selection Pivot Setup
@@ -273,7 +466,28 @@ const SceneController: React.FC<SceneControllerProps> = ({
   );
   const anySelectedLocked = selectedNodes.some((n) => n.locked);
   const singleSelectedId = selectedNodes.length === 1 ? selectedNodes[0].id : null;
-  const singleSelectedObj = singleSelectedId ? nodeObjects.current[singleSelectedId] : null;
+  const singleSelectedIdRef = useRef<string | null>(singleSelectedId);
+  singleSelectedIdRef.current = singleSelectedId;
+  const [singleSelectedObj, setSingleSelectedObj] = useState<THREE.Group | null>(null);
+
+  const handleRegisterNodeObject = useCallback(
+    (id: string, obj: THREE.Group | null) => {
+      if (obj) {
+        nodeObjects.current[id] = obj;
+      } else {
+        delete nodeObjects.current[id];
+      }
+      if (id === singleSelectedIdRef.current) {
+        setSingleSelectedObj((prev) => (prev === obj ? prev : obj));
+      }
+    },
+    [nodeObjects]
+  );
+
+  useLayoutEffect(() => {
+    const nextObj = singleSelectedId ? nodeObjects.current[singleSelectedId] ?? null : null;
+    setSingleSelectedObj((prev) => (prev === nextObj ? prev : nextObj));
+  }, [singleSelectedId, nodeObjects]);
 
   const gizmoMode: 'translate' | 'rotate' | 'scale' | null =
     transformMode === 'translate' || transformMode === 'rotate' || transformMode === 'scale'
@@ -346,6 +560,14 @@ const SceneController: React.FC<SceneControllerProps> = ({
 
   const handleGroundPointerDown = (e: ThreeEvent<PointerEvent>) => {
     if (isHandMode) return;
+    if ((transformMode === 'text' || transformMode === 'text_2d') && e.button === 0) {
+      e.stopPropagation();
+      const pt: Vec3 = [e.point.x, Math.max(0, e.point.y), e.point.z];
+      const opts = { bypassSnap: e.altKey || altHeld };
+      if (transformMode === 'text_2d') place2DTextNode(pt, opts);
+      else placeTextNode(pt, opts);
+      return;
+    }
     if (connectingFrom && e.button === 0) {
       cancelConnecting();
       return;
@@ -358,6 +580,13 @@ const SceneController: React.FC<SceneControllerProps> = ({
   const snapActive = activeScene.snapToGrid && !altHeld;
 
   const orbitMouseButtons = useMemo(() => {
+    if (isPresenting) {
+      return {
+        LEFT: THREE.MOUSE.ROTATE,
+        MIDDLE: THREE.MOUSE.PAN,
+        RIGHT: THREE.MOUSE.ROTATE,
+      };
+    }
     if (isHandMode) {
       return {
         LEFT: THREE.MOUSE.PAN,
@@ -377,7 +606,7 @@ const SceneController: React.FC<SceneControllerProps> = ({
       MIDDLE: THREE.MOUSE.PAN,
       RIGHT: THREE.MOUSE.ROTATE,
     };
-  }, [isHandMode, altHeld, isTransforming]);
+  }, [isPresenting, isHandMode, altHeld, isTransforming]);
 
   const gizmoTargetObj =
     selectedNodes.length === 1
@@ -387,7 +616,8 @@ const SceneController: React.FC<SceneControllerProps> = ({
       : null;
 
   return (
-    <>
+    <LabelLayoutContext.Provider value={labelLayoutCtx}>
+      <TimelineClockDriver />
       {cameraMode === 'perspective' ? (
         <PerspectiveCamera makeDefault position={[11.2, 9.4, 11.2]} fov={42} near={0.1} far={250} />
       ) : (
@@ -397,9 +627,11 @@ const SceneController: React.FC<SceneControllerProps> = ({
       <OrbitControls
         ref={orbitRef}
         makeDefault
-        enabled={!isTransforming}
+        enabled={!isTransforming && !isEditingText && !isLabelInteracting}
         enableDamping
         dampingFactor={0.08}
+        autoRotate={isPresenting && presentAutoOrbit}
+        autoRotateSpeed={0.85}
         zoomToCursor
         mouseButtons={orbitMouseButtons}
         maxPolarAngle={Math.PI / 2 - 0.03}
@@ -448,11 +680,13 @@ const SceneController: React.FC<SceneControllerProps> = ({
         />
       )}
 
-      {/* Subtle Axis Origin Guides */}
-      <group position={[0, 0.005, 0]}>
-        <Line points={[[-3, 0, 0], [3, 0, 0]]} color="#ef4444" lineWidth={1} transparent opacity={0.35} />
-        <Line points={[[0, 0, -3], [0, 0, 3]]} color="#3b82f6" lineWidth={1} transparent opacity={0.35} />
-      </group>
+      {/* Subtle Axis Origin Guides (hidden during Present View) */}
+      {!isPresenting && (
+        <group position={[0, 0.005, 0]}>
+          <Line points={[[-3, 0, 0], [3, 0, 0]]} color="#ef4444" lineWidth={1} transparent opacity={0.35} />
+          <Line points={[[0, 0, -3], [0, 0, 3]]} color="#3b82f6" lineWidth={1} transparent opacity={0.35} />
+        </group>
+      )}
 
       {/* Live Alignment Guides during drag */}
       {alignmentGuides.map((g, idx) => (
@@ -484,11 +718,9 @@ const SceneController: React.FC<SceneControllerProps> = ({
         <Node3DRenderer
           key={node.id}
           node={node}
-          isSelected={selectedNodeIds.includes(node.id)}
+          isSelected={!isPresenting && selectedNodeIds.includes(node.id)}
           showLabels={activeScene.showLabels}
-          onRegisterObject={(id, obj) => {
-            nodeObjects.current[id] = obj;
-          }}
+          onRegisterObject={handleRegisterNodeObject}
           onStartDirectDrag={onStartDirectDrag}
           onNodeRightDown={onNodeRightDown}
           onHoverConnectionPoint={(pt) => {
@@ -501,10 +733,12 @@ const SceneController: React.FC<SceneControllerProps> = ({
       <group ref={multiPivotRef} />
 
       {/* Figma-Style 3D Bounding Box Resize & Rotation Handles */}
-      <SelectionBoundsOverlay
-        selectedNodes={selectedNodes}
-        onHandleDragChange={setIsTransforming}
-      />
+      {!isPresenting && (
+        <SelectionBoundsOverlay
+          selectedNodes={selectedNodes}
+          onHandleDragChange={setIsTransforming}
+        />
+      )}
 
       {/* Render Connections */}
       {activeScene.connections.map((conn) => {
@@ -516,8 +750,36 @@ const SceneController: React.FC<SceneControllerProps> = ({
             key={conn.id}
             connection={conn}
             nodes={activeScene.nodes}
-            isSelected={selectedConnectionId === conn.id}
+            isSelected={!isPresenting && selectedConnectionId === conn.id}
             showLabels={activeScene.showLabels}
+            defaultTitleSize={activeScene.defaultPathTitleSize ?? 12}
+            onSelectPathHit={(e, fallbackId) => {
+              const hitConnIds: string[] = [];
+              for (const hit of e.intersections ?? []) {
+                const cid = hit.object.userData?.connectionId as string | undefined;
+                if (cid && !hitConnIds.includes(cid)) {
+                  hitConnIds.push(cid);
+                }
+              }
+              if (hitConnIds.length === 0) hitConnIds.push(fallbackId);
+
+              const sameSpot =
+                lastPathClickRef.current !== null &&
+                Math.hypot(
+                  e.clientX - lastPathClickRef.current.x,
+                  e.clientY - lastPathClickRef.current.y
+                ) <= 6;
+
+              let chosenId = hitConnIds[0];
+              if (sameSpot && hitConnIds.length > 1 && selectedConnectionId) {
+                const idx = hitConnIds.indexOf(selectedConnectionId);
+                if (idx >= 0) {
+                  chosenId = hitConnIds[(idx + 1) % hitConnIds.length];
+                }
+              }
+              lastPathClickRef.current = { x: e.clientX, y: e.clientY };
+              selectConnection(chosenId);
+            }}
           />
         );
       })}
@@ -543,7 +805,7 @@ const SceneController: React.FC<SceneControllerProps> = ({
       )}
 
       {/* Interactive 3D XYZ Transform Gizmo (Single or Multi-Selection) */}
-      {gizmoTargetObj && gizmoMode && !anySelectedLocked && (
+      {!isPresenting && gizmoTargetObj && gizmoMode && !anySelectedLocked && (
         <TransformControls
           object={gizmoTargetObj}
           mode={gizmoMode}
@@ -628,7 +890,7 @@ const SceneController: React.FC<SceneControllerProps> = ({
           }}
         />
       )}
-    </>
+    </LabelLayoutContext.Provider>
   );
 };
 
@@ -636,7 +898,7 @@ export const SceneCanvas: React.FC = () => {
   const containerRef = useRef<HTMLDivElement>(null);
   const nodeObjects = useRef<Record<string, THREE.Group | null>>({});
   const marqueeTriggerRef = useRef<((rect: MarqueeRect, additive: boolean) => void) | null>(null);
-  const dropRaycasterRef = useRef<((clientX: number, clientY: number) => Vec3) | null>(null);
+  const dropRaycasterRef = useRef<((clientX: number, clientY: number, planeY?: number) => Vec3 | null) | null>(null);
 
   const [isTransforming, setIsTransforming] = useState(false);
   const [cursorPoint, setCursorPoint] = useState<THREE.Vector3 | null>(null);
@@ -650,9 +912,9 @@ export const SceneCanvas: React.FC = () => {
   const loadAuthFlowTemplate = useWorkspaceStore((s) => s.loadAuthFlowTemplate);
   const activeProject = useWorkspaceStore((s) => s.getActiveProject());
   const activeScene = useWorkspaceStore((s) => s.getActiveScene());
-  const cameraMode = useWorkspaceStore((s) => s.cameraMode);
   const transformMode = useWorkspaceStore((s) => s.transformMode);
   const isSpaceHandActive = useWorkspaceStore((s) => s.isSpaceHandActive);
+  const isPresenting = useWorkspaceStore((s) => s.isPresenting);
   const connectingFrom = useWorkspaceStore((s) => s.connectingFrom);
   const cancelConnecting = useWorkspaceStore((s) => s.cancelConnecting);
   const clearSelection = useWorkspaceStore((s) => s.clearSelection);
@@ -660,6 +922,7 @@ export const SceneCanvas: React.FC = () => {
   const pushHistorySnapshot = useWorkspaceStore((s) => s.pushHistorySnapshot);
   const setContextMenu = useWorkspaceStore((s) => s.setContextMenu);
   const selectNode = useWorkspaceStore((s) => s.selectNode);
+  const setCanvasTransformMode = useWorkspaceStore((s) => s.setTransformMode);
 
   const isHandMode = isSpaceHandActive || transformMode === 'hand';
 
@@ -686,10 +949,12 @@ export const SceneCanvas: React.FC = () => {
   const rightDownRef = useRef<{ x: number; y: number; nodeId?: string } | null>(null);
 
   const handleNodeRightDown = useCallback((nodeId: string, e: ThreeEvent<PointerEvent>) => {
+    if (useWorkspaceStore.getState().isPresenting) return;
     rightDownRef.current = { x: e.clientX, y: e.clientY, nodeId };
   }, []);
 
   const handleContainerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (useWorkspaceStore.getState().isPresenting) return;
     setContextMenu(null);
     if (isHandMode && e.button === 0) {
       setIsPanningDrag(true);
@@ -701,6 +966,10 @@ export const SceneCanvas: React.FC = () => {
 
   const handleContainerPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     setIsPanningDrag(false);
+    if (useWorkspaceStore.getState().isPresenting) {
+      rightDownRef.current = null;
+      return;
+    }
     if (e.button === 2 && rightDownRef.current) {
       const dist = Math.hypot(e.clientX - rightDownRef.current.x, e.clientY - rightDownRef.current.y);
       const targetNodeId = rightDownRef.current.nodeId;
@@ -731,6 +1000,7 @@ export const SceneCanvas: React.FC = () => {
   // Empty Ground PointerDown -> Marquee selection or Deselect
   const handleEmptyGroundPointerDown = useCallback(
     (e: ThreeEvent<PointerEvent>) => {
+      if (useWorkspaceStore.getState().isPresenting || useWorkspaceStore.getState().isEditingText) return;
       if (e.button !== 0 || isHandMode || altHeld || isTransforming) return;
       if (!containerRef.current) return;
       const rect = containerRef.current.getBoundingClientRect();
@@ -758,6 +1028,7 @@ export const SceneCanvas: React.FC = () => {
       const onUp = (ev: PointerEvent) => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onCancel);
         if (dragging) {
           const curX = ev.clientX - rect.left;
           const curY = ev.clientY - rect.top;
@@ -774,8 +1045,16 @@ export const SceneCanvas: React.FC = () => {
         }
       };
 
+      const onCancel = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onCancel);
+        setMarqueeBox(null);
+      };
+
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onCancel);
     },
     [altHeld, clearSelection, isHandMode, isTransforming]
   );
@@ -783,6 +1062,7 @@ export const SceneCanvas: React.FC = () => {
   // Direct XZ Node Dragging in Select Mode with Grid Snap + Alignment Guides
   const handleStartDirectDrag = useCallback(
     (primaryNodeId: string, e: ThreeEvent<PointerEvent>) => {
+      if (useWorkspaceStore.getState().isPresenting || useWorkspaceStore.getState().isEditingText) return;
       const startScreen = { x: e.clientX, y: e.clientY };
       const startPoint = e.point.clone();
       let started = false;
@@ -810,7 +1090,7 @@ export const SceneCanvas: React.FC = () => {
           setIsTransforming(true);
           pushHistorySnapshot();
         }
-        const hit = dropRaycasterRef.current?.(ev.clientX, ev.clientY);
+        const hit = dropRaycasterRef.current?.(ev.clientX, ev.clientY, startPoint.y);
         if (!hit) return;
 
         let dx = hit[0] - startPoint.x;
@@ -892,12 +1172,14 @@ export const SceneCanvas: React.FC = () => {
       const onUp = () => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
         setIsTransforming(false);
         setAlignmentGuides([]);
       };
 
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
     },
     [pushHistorySnapshot, updateNodesBatch]
   );
@@ -914,9 +1196,8 @@ export const SceneCanvas: React.FC = () => {
           type: ComponentType;
           templateId?: string;
         };
-        const dropPos: Vec3 = dropRaycasterRef.current
-          ? dropRaycasterRef.current(e.clientX, e.clientY)
-          : [0, 0, 0];
+        const dropPos: Vec3 =
+          dropRaycasterRef.current?.(e.clientX, e.clientY, 0) ?? [0, 0, 0];
 
         const tpl: ComponentTemplate | undefined = payload.templateId
           ? activeProject.componentTemplates.find((t) => t.id === payload.templateId)
@@ -929,10 +1210,14 @@ export const SceneCanvas: React.FC = () => {
     [activeProject.componentTemplates, addNode]
   );
 
-  const cursorStyle = isHandMode
+  const cursorStyle = isPresenting
+    ? 'grab'
+    : isHandMode
     ? isPanningDrag
       ? 'grabbing'
       : 'grab'
+    : transformMode === 'text' || transformMode === 'text_2d'
+    ? 'text'
     : transformMode === 'connect'
     ? 'crosshair'
     : 'default';
@@ -941,26 +1226,32 @@ export const SceneCanvas: React.FC = () => {
     <div
       ref={containerRef}
       onDragOver={(e) => {
+        if (isPresenting) return;
         e.preventDefault();
         setIsDragOver(true);
       }}
       onDragLeave={() => setIsDragOver(false)}
-      onDrop={handleDrop}
+      onDrop={(e) => {
+        if (!isPresenting) handleDrop(e);
+      }}
       onPointerDown={handleContainerPointerDown}
       onPointerUp={handleContainerPointerUp}
       onContextMenu={(e) => e.preventDefault()}
-      className="relative z-0 w-full h-full overflow-hidden rounded-[9px] select-none"
+      className={`relative z-0 w-full h-full overflow-hidden select-none ${
+        isPresenting ? 'rounded-none' : 'rounded-[8px]'
+      }`}
       style={{
         isolation: 'isolate',
         cursor: cursorStyle,
         background: `radial-gradient(circle at 50% 48%, var(--bg-canvas-radial) 0%, var(--bg-canvas) 75%)`,
-        border: `1px solid ${isDragOver ? 'var(--accent-primary)' : 'var(--border-subtle)'}`,
+        border: isPresenting
+          ? 'none'
+          : `1px solid ${isDragOver ? 'var(--accent-primary)' : 'var(--border-subtle)'}`,
       }}
     >
       <Canvas
         shadows
         dpr={[1, 2]}
-        key={cameraMode}
         gl={{ antialias: true, preserveDrawingBuffer: true }}
       >
         <SceneController
@@ -1047,26 +1338,59 @@ export const SceneCanvas: React.FC = () => {
         </div>
       )}
 
-      {/* Subtle Bottom-Right Viewport Controls Hint */}
-      <div
-        className="pointer-events-none hidden md:flex items-center gap-2 absolute bottom-2 right-2.5 z-10 px-2 py-0.5 rounded text-[10px]"
-        style={{
-          background: 'rgba(20,19,18,0.65)',
-          color: 'var(--text-muted)',
-          border: '1px solid var(--border-subtle)',
-        }}
-      >
-        <span>Drag empty: Marquee</span>
-        <span>·</span>
-        <span>Right-drag / Alt+drag: Orbit</span>
-        <span>·</span>
-        <span>Space+drag: Pan</span>
-        <span>·</span>
-        <span>Right-click: Menu</span>
-      </div>
+      {/* Active Text Placement Banner */}
+      {(transformMode === 'text' || transformMode === 'text_2d') && !isPresenting && !connectingFrom && (
+        <div
+          role="status"
+          aria-label="Text placement mode"
+          className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-1.5 rounded-full text-[11.5px] font-semibold"
+          style={{
+            background: 'var(--bg-card)',
+            border: '1.5px solid var(--accent-primary)',
+            boxShadow: 'var(--shadow-tactile)',
+            color: 'var(--text-primary)',
+          }}
+        >
+          <span
+            className={`w-2 h-2 rounded-full animate-pulse ${
+              transformMode === 'text_2d' ? 'bg-sky-400' : 'bg-purple-400'
+            }`}
+          />
+          {transformMode === 'text_2d'
+            ? 'Click anywhere in 3D space to place 2D Text'
+            : 'Click anywhere in 3D space to place Text'}
+          <button
+            onClick={() => setCanvasTransformMode('select')}
+            className="ml-1 px-1.5 py-0.5 rounded text-[10.5px] font-bold"
+            style={{ background: 'var(--bg-pill)', border: '1px solid var(--border-subtle)' }}
+          >
+            ESC
+          </button>
+        </div>
+      )}
 
-      {/* Helpful Empty State Overlay (non-blocking for drag-drop) */}
-      {activeScene.nodes.length === 0 && (
+      {/* Subtle Bottom-Right Viewport Controls Hint (hidden in Present View) */}
+      {!isPresenting && (
+        <div
+          className="pointer-events-none hidden md:flex items-center gap-2 absolute bottom-2 right-2.5 z-10 px-2 py-0.5 rounded text-[10px]"
+          style={{
+            background: 'rgba(20,19,18,0.65)',
+            color: 'var(--text-muted)',
+            border: '1px solid var(--border-subtle)',
+          }}
+        >
+          <span>Drag empty: Marquee</span>
+          <span>·</span>
+          <span>Right-drag / Alt+drag: Orbit</span>
+          <span>·</span>
+          <span>Space+drag: Pan</span>
+          <span>·</span>
+          <span>Right-click: Menu</span>
+        </div>
+      )}
+
+      {/* Helpful Empty State Overlay (hidden while placing Text with T tool) */}
+      {activeScene.nodes.length === 0 && transformMode !== 'text' && transformMode !== 'text_2d' && (
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center p-4 text-center">
           <div
             className="pointer-events-auto max-w-md rounded-xl px-5 py-4"
@@ -1114,6 +1438,7 @@ export const SceneCanvas: React.FC = () => {
                   ['api_gateway', '+ API Gateway'],
                   ['postgresql', '+ Database'],
                   ['custom_shape', '+ Custom 3D'],
+                  ['text_object', '+ 3D Text (T)'],
                 ] as Array<[ComponentType, string]>
               ).map(([t, label]) => (
                 <button

@@ -15,6 +15,18 @@ export const CommandSearchModal: React.FC = () => {
     if (searchOpen) setQuery('');
   }, [searchOpen]);
 
+  useEffect(() => {
+    if (!searchOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSearchOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [searchOpen, setSearchOpen]);
+
   if (!searchOpen) return null;
 
   const q = query.trim().toLowerCase();
@@ -36,6 +48,9 @@ export const CommandSearchModal: React.FC = () => {
       onClick={() => setSearchOpen(false)}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Search 3D components and objects"
         className="w-full max-w-lg rounded-xl overflow-hidden"
         style={{
           background: 'var(--bg-panel)',
@@ -58,7 +73,11 @@ export const CommandSearchModal: React.FC = () => {
             className="flex-1 bg-transparent outline-none text-[13px]"
             style={{ color: 'var(--text-primary)' }}
           />
-          <button onClick={() => setSearchOpen(false)} className="p-1 opacity-70 hover:opacity-100">
+          <button
+            onClick={() => setSearchOpen(false)}
+            aria-label="Close search"
+            className="p-1 opacity-70 hover:opacity-100"
+          >
             <X size={14} />
           </button>
         </div>

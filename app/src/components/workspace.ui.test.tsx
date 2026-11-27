@@ -1,0 +1,435 @@
+// @vitest-environment jsdom
+import React, { useRef } from 'react';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { LayersPanel } from './layout/LayersPanel';
+import { RightInspector } from './inspector/RightInspector';
+import { ComponentInspector } from './inspector/ComponentInspector';
+import { ConnectionInspector } from './inspector/ConnectionInspector';
+import { TopToolbar } from './layout/TopToolbar';
+import { Canvas2DView } from './scene/Canvas2DView';
+import { CommandSearchModal } from './layout/CommandSearchModal';
+import { AnimationTimeline } from './timeline/AnimationTimeline';
+import { ErrorBoundary } from './common/ErrorBoundary';
+
+describe('NEXUS 3D UI Component Verification (jsdom + RTL)', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    useWorkspaceStore.getState().clearActiveScene();
+    useWorkspaceStore.setState({ past: [], future: [] });
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('AUDIT-002: isolates 60fps timeline ticks into leaf displays without re-rendering toolbar/timeline wrappers', () => {
+    let toolbarRenders = 0;
+    const ToolbarSpy: React.FC = () => {
+      toolbarRenders += 1;
+      return <TopToolbar onToggleMobileLibrary={() => {}} />;
+    };
+
+    const TimelineWrapperSpy: React.FC = () => {
+      const rendersRef = useRef(0);
+      rendersRef.current += 1;
+      return (
+        <div data-testid="timeline-host" data-renders={rendersRef.current}>
+          <AnimationTimeline />
+        </div>
+      );
+    };
+
+    render(
+      <>
+        <ToolbarSpy />
+        <TimelineWrapperSpy />
+      </>
+    );
+
+    expect(toolbarRenders).toBe(1);
+    const hostEl = screen.getByTestId('timeline-host');
+    expect(hostEl.getAttribute('data-renders')).toBe('1');
+
+    act(() => {
+      useWorkspaceStore.getState().play();
+      useWorkspaceStore.getState().advanceTime(0.05);
+      useWorkspaceStore.getState().advanceTime(0.05);
+      useWorkspaceStore.getState().advanceTime(0.05);
+      useWorkspaceStore.getState().advanceTime(0.05);
+    });
+
+    // Neither TopToolbar nor the timeline wrapper re-rendered on clock advance
+    expect(toolbarRenders).toBe(1);
+    expect(hostEl.getAttribute('data-renders')).toBe('1');
+    expect(screen.getByText(/0\.2s/)).toBeTruthy();
+
+    // Adjusting timeline duration updates authoritative store duration
+    const durInput = screen.getByLabelText('Timeline duration seconds') as HTMLInputElement;
+    fireEvent.change(durInput, { target: { value: '18' } });
+    expect(useWorkspaceStore.getState().timelineDuration).toBe(18);
+  });
+
+  it('PRESENT & NLE SEQUENCER: enters Present View playing flows cleanly, clears editing state, and exits back cleanly', () => {
+    const store = useWorkspaceStore.getState();
+    const a = store.addNode('server', [-3, 0, 0]);
+    const b = store.addNode('postgresql', [3, 0, 0]);
+    store.startConnecting(a.id, 'east');
+    const conn = store.completeConnection(b.id, 'west')!;
+    store.stop();
+    store.setRenamingTarget({ kind: 'node', id: a.id, source: 'viewport' });
+
+    // Entering Present View starts flow playback and clears authoring state
+    act(() => {
+      useWorkspaceStore.getState().enterPresentMode();
+    });
+    const presState = useWorkspaceStore.getState();
+    expect(presState.isPresenting).toBe(true);
+    expect(presState.playbackState).toBe('playing');
+    expect(presState.currentTime).toBe(0);
+    expect(presState.renamingTarget).toBeNull();
+    expect(presState.connectingFrom).toBeNull();
+
+    act(() => {
+      useWorkspaceStore.getState().exitPresentMode();
+    });
+    expect(useWorkspaceStore.getState().isPresenting).toBe(false);
+
+    // TopToolbar Present button triggers enterPresentMode
+    render(<TopToolbar onToggleMobileLibrary={() => {}} />);
+    fireEvent.click(screen.getByLabelText('Present flow fullscreen'));
+    expect(useWorkspaceStore.getState().isPresenting).toBe(true);
+
+    // NLE Timeline displays calibrated tracks & role prefix
+    render(<AnimationTimeline />);
+    expect(screen.getByLabelText('Timeline Sequencer')).toBeTruthy();
+    expect(screen.getAllByText(conn.request.name).length).toBeGreaterThanOrEqual(1);
+    act(() => {
+      useWorkspaceStore.getState().exitPresentMode();
+    });
+  });
+
+  it('NLE CLIP TRIM BARS: right edge adjusts duration/period, left edge trims delay with pinned end, body shifts delay, and Undo restores', () => {
+    const store = useWorkspaceStore.getState();
+    const a = store.addNode('server', [-3, 0, 0]);
+    const b = store.addNode('postgresql', [3, 0, 0]);
+    store.startConnecting(a.id, 'east');
+    const conn = store.completeConnection(b.id, 'west')!;
+    // speed = 2 => speedFactor = 1.0 => effDur === duration
+    store.updateConnectionFlow(conn.id, 'request', conn.request.id, {
+      name: 'Auth Packet',
+      speed: 2,
+      delay: 1.0,
+      duration: 2.0,
+    });
+    store.setTimelineDuration(6);
+
+    const { container } = render(<AnimationTimeline />);
+    const laneOverlay = container.querySelector('.pointer-events-none.inset-y-0') as HTMLElement;
+    Object.defineProperty(laneOverlay, 'clientWidth', { value: 600, configurable: true });
+
+    const startHandle = screen.getByLabelText('Adjust start time for Auth Packet');
+    const endHandle = screen.getByLabelText('Adjust duration for Auth Packet');
+    const clipBody = container.querySelector('[data-clip-body="true"]') as HTMLElement;
+
+    // 1. Right handle drag +150px on 600px/6s lane (+1.5s) => duration becomes 3.5s, delay stays 1.0s
+    const past0 = useWorkspaceStore.getState().past.length;
+    fireEvent.pointerDown(endHandle, { button: 0, clientX: 300 });
+    fireEvent.pointerMove(window, { clientX: 450 });
+    fireEvent.pointerUp(window, { clientX: 450 });
+    let reqFlow = useWorkspaceStore.getState().getActiveScene().connections[0].request;
+    expect(reqFlow.delay).toBe(1.0);
+    expect(reqFlow.duration).toBe(3.5);
+    expect(useWorkspaceStore.getState().past.length).toBe(past0 + 1);
+
+    // 2. Left handle drag +100px (+1.0s) => delay becomes 2.0s, duration shrinks to 2.5s (end pinned at 4.5s)
+    fireEvent.pointerDown(startHandle, { button: 0, clientX: 200 });
+    fireEvent.pointerMove(window, { clientX: 300 });
+    fireEvent.pointerUp(window, { clientX: 300 });
+    reqFlow = useWorkspaceStore.getState().getActiveScene().connections[0].request;
+    expect(reqFlow.delay).toBe(2.0);
+    expect(reqFlow.duration).toBe(2.5);
+
+    // 3. Body drag +200px (+2.0s) => delay shifts to 4.0s, duration stays 2.5s, timeline auto-expands to ceil(6.5) = 7s
+    fireEvent.pointerDown(clipBody, { button: 0, clientX: 250 });
+    fireEvent.pointerMove(window, { clientX: 450 });
+    fireEvent.pointerUp(window, { clientX: 450 });
+    reqFlow = useWorkspaceStore.getState().getActiveScene().connections[0].request;
+    expect(reqFlow.delay).toBe(4.0);
+    expect(reqFlow.duration).toBe(2.5);
+    expect(useWorkspaceStore.getState().timelineDuration).toBe(7);
+
+    // 4. Keyboard arrow nudge on focused right trim bar (+0.5s with Shift+ArrowRight)
+    fireEvent.keyDown(endHandle, { key: 'ArrowRight', shiftKey: true });
+    reqFlow = useWorkspaceStore.getState().getActiveScene().connections[0].request;
+    expect(reqFlow.duration).toBe(3.0);
+
+    // 5. Undo reverses the keyboard nudge cleanly
+    act(() => {
+      useWorkspaceStore.getState().undo();
+    });
+    expect(useWorkspaceStore.getState().getActiveScene().connections[0].request.duration).toBe(2.5);
+  });
+
+  it('TEXT BOX WIDTH TOGGLE: keeps Auto/Fixed button anchored in its place while revealing non-squished Fixed slider + 140px input row below', () => {
+    const store = useWorkspaceStore.getState();
+    const node = store.addNode('server', [0, 0, 0]);
+    store.selectNode(node.id);
+
+    render(<RightInspector />);
+
+    const toFixedBtn = screen.getByRole('button', { name: 'Switch Box Width to Fixed' });
+    expect(toFixedBtn.textContent).toBe('Auto');
+    expect(screen.queryByLabelText('Box width pixels')).toBeNull();
+
+    // Pressing Auto converts the same button slot to Fixed and opens the separate width controls row below
+    fireEvent.click(toFixedBtn);
+    const toAutoBtn = screen.getByRole('button', { name: 'Switch Box Width to Auto' });
+    expect(toAutoBtn.textContent).toBe('Fixed');
+    expect(toAutoBtn.parentElement?.className).toContain('justify-between');
+
+    const widthInput = screen.getByLabelText('Box width pixels') as HTMLInputElement;
+    expect(widthInput.value).toBe('140');
+    fireEvent.change(widthInput, { target: { value: '240' } });
+    expect(useWorkspaceStore.getState().getActiveScene().nodes[0].textStyle?.boxWidth).toBe(240);
+
+    fireEvent.click(toAutoBtn);
+    expect(useWorkspaceStore.getState().getActiveScene().nodes[0].textStyle?.boxWidth).toBeNull();
+  });
+
+  it('CLEAR INSPECTOR LABELS: removes compound slash labels and ensures every checkbox has an explicit adjacent text label', () => {
+    const store = useWorkspaceStore.getState();
+    const srv = store.addNode('server', [-3, 0, 0]);
+    const db = store.addNode('postgresql', [3, 0, 0]);
+    store.startConnecting(srv.id, 'east');
+    const conn = store.completeConnection(db.id, 'west')!;
+
+    // 1. Server ComponentInspector + TextStyleSection
+    const { container: srvContainer, unmount: unmountSrv } = render(<ComponentInspector node={srv} />);
+    expect(screen.queryByText('Padding / Border')).toBeNull();
+    expect(screen.queryByText('Rack Units / Servers')).toBeNull();
+    expect(screen.queryByText('CPU / RAM / Disk (GB)')).toBeNull();
+    expect(screen.getByText('Padding')).toBeTruthy();
+    expect(screen.getByText('Box Border')).toBeTruthy();
+
+    srvContainer.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+      expect(cb.getAttribute('role')).toBe('switch');
+      expect(cb.className).toContain('sr-only');
+      const label = cb.closest('label');
+      expect(label?.textContent?.trim().length).toBeGreaterThan(0);
+    });
+    unmountSrv();
+
+    // 2. ConnectionInspector Request & Path tabs
+    const { container: connContainer } = render(<ConnectionInspector connection={conn} />);
+    expect(screen.queryByText('Duration (s) / Delay (s)')).toBeNull();
+    expect(screen.queryByText('Direction / Loop')).toBeNull();
+    expect(screen.getByText('Flow Duration')).toBeTruthy();
+    expect(screen.getByText('Start Delay')).toBeTruthy();
+    expect(screen.getByText('Repeat loop')).toBeTruthy();
+
+    connContainer.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+      expect(cb.getAttribute('role')).toBe('switch');
+      expect(cb.className).toContain('sr-only');
+      const label = cb.closest('label');
+      expect(label?.textContent?.trim().length).toBeGreaterThan(0);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Path' }));
+    expect(screen.queryByText('Thickness / Parallel')).toBeNull();
+    expect(screen.queryByText('Direction / Bidirectional')).toBeNull();
+    expect(screen.getByText('Path Thickness')).toBeTruthy();
+    expect(screen.getByText('Parallel Offset')).toBeTruthy();
+    expect(screen.getAllByText('Bidirectional').length).toBeGreaterThanOrEqual(1);
+    connContainer.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+      expect(cb.getAttribute('role')).toBe('switch');
+      expect(cb.className).toContain('sr-only');
+      const label = cb.closest('label');
+      expect(label?.textContent?.trim().length).toBeGreaterThan(0);
+    });
+  });
+
+  it('TEXT TOOL (T): TopToolbar button activates Text mode, ComponentInspector edits text & XYZ dimensions/directions seamlessly', () => {
+    render(<TopToolbar onToggleMobileLibrary={() => {}} />);
+    const textBtn = screen.getByTitle('Text (T)');
+    fireEvent.click(textBtn);
+    expect(useWorkspaceStore.getState().transformMode).toBe('text');
+
+    let placed!: ReturnType<ReturnType<typeof useWorkspaceStore.getState>['placeTextNode']>;
+    act(() => {
+      placed = useWorkspaceStore.getState().placeTextNode([1.5, 2.0, -1.0], {
+        startEditing: false,
+      });
+    });
+
+    render(<ComponentInspector node={placed} />);
+    const textInput = screen.getByLabelText('3D Text content') as HTMLInputElement;
+    fireEvent.change(textInput, { target: { value: 'Core Cluster Zone' } });
+    fireEvent.blur(textInput);
+
+    const wInput = screen.getByLabelText('Custom width') as HTMLInputElement;
+    const hInput = screen.getByLabelText('Custom height') as HTMLInputElement;
+    const dInput = screen.getByLabelText('Custom depth') as HTMLInputElement;
+    fireEvent.change(wInput, { target: { value: '2.8' } });
+    fireEvent.change(hInput, { target: { value: '1.2' } });
+    fireEvent.change(dInput, { target: { value: '0.9' } });
+
+    const current = useWorkspaceStore.getState().getActiveScene().nodes[0];
+    expect(current.name).toBe('Core Cluster Zone');
+    expect(current.position).toEqual([1.5, 2.0, -1.0]);
+    if (current.config.kind === 'custom') {
+      expect(current.config.textContent).toBe('Core Cluster Zone');
+      expect(current.config.width).toBe(2.8);
+      expect(current.config.height).toBe(1.2);
+      expect(current.config.depth).toBe(0.9);
+    }
+  });
+
+  it('AUDIT-003: LayersPanel normal click single-selects ungrouped nodes while Ctrl+Click adds and locked rows block inline rename', () => {
+    const store = useWorkspaceStore.getState();
+    const a = store.addNode('server', [-2, 0, 0]);
+    const b = store.addNode('redis', [2, 0, 0]);
+    store.renameNode(a.id, 'Server Alpha');
+    store.renameNode(b.id, 'Redis Beta');
+
+    render(<LayersPanel />);
+
+    fireEvent.click(screen.getByText('Server Alpha'));
+    expect(useWorkspaceStore.getState().selectedNodeIds).toEqual([a.id]);
+
+    // Normal click in LayersPanel must replace selection with single node b
+    fireEvent.click(screen.getByText('Redis Beta'));
+    expect(useWorkspaceStore.getState().selectedNodeIds).toEqual([b.id]);
+
+    // Ctrl+click toggles/adds selection in LayersPanel
+    fireEvent.click(screen.getByText('Server Alpha'), { ctrlKey: true });
+    expect(useWorkspaceStore.getState().selectedNodeIds).toEqual([b.id, a.id]);
+
+    // Double-clicking a locked node in LayersPanel must NOT enter rename mode
+    act(() => {
+      useWorkspaceStore.getState().toggleNodeLock(a.id);
+    });
+    fireEvent.doubleClick(screen.getByText('Server Alpha'));
+    expect(useWorkspaceStore.getState().renamingTarget).toBeNull();
+  });
+
+  it('AUDIT-011: removes non-functional Group TextStyleSection and buffers Group Name into a single undo step', () => {
+    const store = useWorkspaceStore.getState();
+    const a = store.addNode('server', [-2, 0, 0]);
+    const b = store.addNode('postgresql', [2, 0, 0]);
+    store.setSelectedNodes([a.id, b.id]);
+    store.groupSelection();
+
+    render(<RightInspector />);
+
+    // Non-functional Group TextStyleSection must not be rendered
+    expect(screen.queryByLabelText('Text fill color')).toBeNull();
+    expect(screen.queryByLabelText('Label background color')).toBeNull();
+
+    const groupInput = screen.getByLabelText('Group name') as HTMLInputElement;
+    const pastBefore = useWorkspaceStore.getState().past.length;
+    fireEvent.change(groupInput, { target: { value: 'Core Cluster' } });
+    // Keystrokes are buffered until blur/Enter
+    expect(useWorkspaceStore.getState().past.length).toBe(pastBefore);
+
+    fireEvent.blur(groupInput);
+    expect(useWorkspaceStore.getState().getActiveScene().groups[0].name).toBe('Core Cluster');
+    expect(useWorkspaceStore.getState().past.length).toBe(pastBefore + 1);
+  });
+
+  it('AUDIT-016: locked ComponentInspector disables edits/delete while remaining selectable and keeping Unlock enabled', () => {
+    const store = useWorkspaceStore.getState();
+    const node = store.addNode('server', [0, 0, 0]);
+    store.toggleNodeLock(node.id);
+    const lockedNode = useWorkspaceStore.getState().getActiveScene().nodes.find((n) => n.id === node.id)!;
+
+    render(<ComponentInspector node={lockedNode} />);
+
+    expect(screen.getByText('Component is locked')).toBeTruthy();
+    const deleteBtn = screen.getByTitle('Unlock object before deleting') as HTMLButtonElement;
+    expect(deleteBtn.disabled).toBe(true);
+
+    const nameInput = screen.getByLabelText('Component name') as HTMLInputElement;
+    expect(nameInput.disabled).toBe(true);
+
+    // Header & banner Unlock button must remain enabled so user can unlock directly
+    const unlockBtn = screen.getByRole('button', { name: 'Unlock' }) as HTMLButtonElement;
+    expect(unlockBtn.disabled).toBe(false);
+    fireEvent.click(unlockBtn);
+    expect(useWorkspaceStore.getState().getActiveScene().nodes.find((n) => n.id === node.id)?.locked).toBe(false);
+  });
+
+  it('AUDIT-012: coalesces Flow Type edits into a single undo snapshot capturing pre-edit value', () => {
+    const store = useWorkspaceStore.getState();
+    const a = store.addNode('server', [-3, 0, 0]);
+    const b = store.addNode('postgresql', [3, 0, 0]);
+    store.startConnecting(a.id, 'east');
+    const conn = store.completeConnection(b.id, 'west')!;
+    const origFlowType = conn.request.flowType;
+
+    render(<ConnectionInspector connection={conn} />);
+
+    const flowTypeInput = screen.getByPlaceholderText('Pick or type flow...') as HTMLInputElement;
+    const pastBefore = useWorkspaceStore.getState().past.length;
+
+    fireEvent.focus(flowTypeInput);
+    fireEvent.change(flowTypeInput, { target: { value: 'gRPC' } });
+    fireEvent.change(flowTypeInput, { target: { value: 'gRPC Stream' } });
+    fireEvent.blur(flowTypeInput);
+
+    expect(useWorkspaceStore.getState().getActiveScene().connections[0].request.flowType).toBe('gRPC Stream');
+    expect(useWorkspaceStore.getState().past.length).toBe(pastBefore + 1);
+
+    act(() => {
+      useWorkspaceStore.getState().undo();
+    });
+    expect(useWorkspaceStore.getState().getActiveScene().connections[0].request.flowType).toBe(origFlowType);
+  });
+
+  it('AUDIT-014 & AUDIT-001: dismisses dropdowns & CommandSearchModal cleanly and renders ErrorBoundary backup recovery UI', () => {
+    render(
+      <>
+        <TopToolbar onToggleMobileLibrary={() => {}} />
+        <CommandSearchModal />
+      </>
+    );
+
+    // Compact Undo/Redo available even when centered nav collapses below xl
+    expect(screen.getAllByLabelText('Undo').length).toBeGreaterThanOrEqual(1);
+
+    // Open project dropdown, then click outside -> closes
+    fireEvent.click(screen.getByTitle('Click for projects, double-click to rename'));
+    expect(screen.getByText('Workspace Name')).toBeTruthy();
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByText('Workspace Name')).toBeNull();
+
+    // Open search modal, press Escape -> closes
+    act(() => {
+      useWorkspaceStore.getState().setSearchOpen(true);
+    });
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(useWorkspaceStore.getState().searchOpen).toBe(false);
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // ErrorBoundary catches render failure and presents recovery options
+    const Bomb: React.FC = () => {
+      throw new Error('Synthetic test crash');
+    };
+    const origErr = console.error;
+    console.error = () => {};
+    try {
+      render(
+        <ErrorBoundary scope="Viewport Test">
+          <Bomb />
+        </ErrorBoundary>
+      );
+      expect(screen.getByText(/Workspace Render Recovery \(Viewport Test\)/i)).toBeTruthy();
+      expect(screen.getByRole('button', { name: /Download Raw Backup/i })).toBeTruthy();
+      expect(screen.getByRole('button', { name: /Retry Render/i })).toBeTruthy();
+    } finally {
+      console.error = origErr;
+    }
+  });
+});

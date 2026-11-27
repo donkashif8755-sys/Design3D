@@ -90,11 +90,13 @@ export function buildConnectionPath(
   const offsetVec = perp.clone().multiplyScalar(parallelOffset);
   const p0 = start.clone().add(offsetVec);
   const pEnd = end.clone().add(offsetVec);
+  const endpointsCoincident = p0.distanceToSquared(pEnd) < 1e-6;
+  const safeEnd = endpointsCoincident ? p0.clone().add(new THREE.Vector3(0.01, 0, 0)) : pEnd;
 
   if (pathGeometry === 'straight') {
-    const mid = new THREE.Vector3().lerpVectors(p0, pEnd, 0.5);
+    const mid = new THREE.Vector3().lerpVectors(p0, safeEnd, 0.5);
     mid.y += pathHeight * 0.15;
-    const curve = new THREE.LineCurve3(p0, pEnd);
+    const curve = new THREE.LineCurve3(p0, safeEnd);
     return {
       points: curve.getPoints(24),
       curve,
@@ -102,12 +104,15 @@ export function buildConnectionPath(
   }
 
   if (pathGeometry === 'curved') {
-    const mid = new THREE.Vector3().lerpVectors(p0, pEnd, 0.5);
+    const mid = new THREE.Vector3().lerpVectors(p0, safeEnd, 0.5);
     mid.y += pathHeight + Math.min(1.5, len * 0.12);
     if (controlPoints[0]) {
       mid.add(new THREE.Vector3(...controlPoints[0]));
     }
-    const curve = new THREE.QuadraticBezierCurve3(p0, mid, pEnd);
+    if (mid.distanceToSquared(p0) < 1e-6) {
+      mid.y += 0.01;
+    }
+    const curve = new THREE.QuadraticBezierCurve3(p0, mid, safeEnd);
     return {
       points: curve.getPoints(48),
       curve,
@@ -115,13 +120,15 @@ export function buildConnectionPath(
   }
 
   if (pathGeometry === 'bezier') {
-    const cp1 = new THREE.Vector3().lerpVectors(p0, pEnd, 0.28);
-    const cp2 = new THREE.Vector3().lerpVectors(p0, pEnd, 0.72);
+    const cp1 = new THREE.Vector3().lerpVectors(p0, safeEnd, 0.28);
+    const cp2 = new THREE.Vector3().lerpVectors(p0, safeEnd, 0.72);
     cp1.y += pathHeight;
     cp2.y += pathHeight;
     if (controlPoints[0]) cp1.add(new THREE.Vector3(...controlPoints[0]));
     if (controlPoints[1]) cp2.add(new THREE.Vector3(...controlPoints[1]));
-    const curve = new THREE.CubicBezierCurve3(p0, cp1, cp2, pEnd);
+    if (cp1.distanceToSquared(p0) < 1e-6) cp1.y += 0.01;
+    if (cp2.distanceToSquared(safeEnd) < 1e-6) cp2.y += 0.01;
+    const curve = new THREE.CubicBezierCurve3(p0, cp1, cp2, safeEnd);
     return {
       points: curve.getPoints(56),
       curve,
@@ -129,17 +136,81 @@ export function buildConnectionPath(
   }
 
   // multi_bend: crisp rounded orthogonal/routed waypoints
-  const liftY = Math.max(p0.y, pEnd.y) + pathHeight;
+  const liftY = Math.max(p0.y, safeEnd.y) + (endpointsCoincident && Math.abs(pathHeight) < 1e-4 ? 0.01 : pathHeight);
   const wp1 = new THREE.Vector3(p0.x, liftY, p0.z);
-  const mid = new THREE.Vector3().lerpVectors(p0, pEnd, 0.5);
+  const mid = new THREE.Vector3().lerpVectors(p0, safeEnd, 0.5);
   mid.y = liftY;
   if (controlPoints[0]) mid.add(new THREE.Vector3(...controlPoints[0]));
-  const wp2 = new THREE.Vector3(pEnd.x, liftY, pEnd.z);
+  const wp2 = new THREE.Vector3(safeEnd.x, liftY, safeEnd.z);
   if (controlPoints[1]) wp2.add(new THREE.Vector3(...controlPoints[1]));
 
-  const curve = new THREE.CatmullRomCurve3([p0, wp1, mid, wp2, pEnd], false, 'catmullrom', 0.25);
+  const curve = new THREE.CatmullRomCurve3([p0, wp1, mid, wp2, safeEnd], false, 'catmullrom', 0.25);
   return {
     points: curve.getPoints(64),
     curve,
   };
+}
+
+export interface CornerResizeInput {
+  startMin: Vec3;
+  startMax: Vec3;
+  cornerSign: [number, number];
+  hitPoint: Vec3;
+  uniform: boolean;
+  snapToGrid: boolean;
+  startNodes: Array<{ id: string; position: Vec3; scale: Vec3 }>;
+}
+
+/**
+ * Pure opposite-corner-anchored XZ resize calculation for single and multi-selection bounds.
+ */
+export function computeCornerResizeUpdates({
+  startMin,
+  startMax,
+  cornerSign,
+  hitPoint,
+  uniform,
+  snapToGrid,
+  startNodes,
+}: CornerResizeInput): Array<{ id: string; patch: { position: Vec3; scale: Vec3 } }> {
+  const [sx, sz] = cornerSign;
+  const anchorX = sx > 0 ? startMin[0] : startMax[0];
+  const anchorZ = sz > 0 ? startMin[2] : startMax[2];
+  const origW = Math.max(0.3, startMax[0] - startMin[0]);
+  const origD = Math.max(0.3, startMax[2] - startMin[2]);
+
+  const spanX = (hitPoint[0] - anchorX) * sx;
+  const spanZ = (hitPoint[2] - anchorZ) * sz;
+  let rx = Math.max(0.25, spanX / origW);
+  let rz = Math.max(0.25, spanZ / origD);
+
+  if (uniform) {
+    const uni = (rx + rz) / 2;
+    rx = uni;
+    rz = uni;
+  }
+  if (snapToGrid) {
+    rx = Math.round(rx * 10) / 10;
+    rz = Math.round(rz * 10) / 10;
+  }
+
+  return startNodes.map((sn) => {
+    const dx = sn.position[0] - anchorX;
+    const dz = sn.position[2] - anchorZ;
+    return {
+      id: sn.id,
+      patch: {
+        position: [
+          Number((anchorX + dx * rx).toFixed(2)),
+          sn.position[1],
+          Number((anchorZ + dz * rz).toFixed(2)),
+        ] as Vec3,
+        scale: [
+          Number(Math.max(0.25, sn.scale[0] * rx).toFixed(2)),
+          sn.scale[1],
+          Number(Math.max(0.25, sn.scale[2] * rz).toFixed(2)),
+        ] as Vec3,
+      },
+    };
+  });
 }

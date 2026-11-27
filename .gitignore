@@ -19,6 +19,10 @@ Thumbs.db
 !.vscode/extensions.json
 .idea/
 
+# Markdown notes (not part of source)
+*.md
+*.MD
+
 # Local workspace, capture, and verification artifacts
 /attachments/
 /capture/

@@ -50,6 +50,7 @@ export type ComponentType =
   | 'empty_object'
   | 'custom_shape'
   | 'text_object'
+  | 'text_2d'
   | 'custom_template';
 
 export type Vec3 = [number, number, number];
@@ -213,7 +214,16 @@ export interface CustomPropertyEntry {
 export interface CustomObjectConfig {
   kind: 'custom';
   objectName: string;
-  geometryType: 'box' | 'cylinder' | 'sphere' | 'cone' | 'torus' | 'octahedron' | 'text' | 'empty';
+  geometryType:
+    | 'box'
+    | 'cylinder'
+    | 'sphere'
+    | 'cone'
+    | 'torus'
+    | 'octahedron'
+    | 'text'
+    | 'text_2d'
+    | 'empty';
   textContent: string;
   width: number;
   height: number;
@@ -240,6 +250,38 @@ export type ComponentConfig =
 
 export type MaterialOverrideType = 'matte' | 'metallic' | 'glass' | 'anodized' | 'wireframe';
 
+export interface TextStyle {
+  visible?: boolean; // default true
+  color: string;
+  colorOpacity?: number; // 0 - 1, default 1 (100%)
+  size: number; // default 12 px, range 10 - 32
+  bold: boolean;
+  italic: boolean;
+  align?: 'left' | 'center' | 'right';
+  vAlign?: 'top' | 'middle' | 'bottom';
+  bgColor: string;
+  bgOpacity: number; // 0 - 1
+  boxWidth?: number | null; // null/undefined = auto width, number = px (60 - 360)
+  padding?: number; // px, range 1 - 16, default 3
+  showBorder?: boolean; // default true
+}
+
+export const DEFAULT_TEXT_STYLE: TextStyle = {
+  visible: true,
+  color: '#f4efe6',
+  colorOpacity: 1,
+  size: 12,
+  bold: true,
+  italic: false,
+  align: 'center',
+  vAlign: 'middle',
+  bgColor: '#22201d',
+  bgOpacity: 0.9,
+  boxWidth: null,
+  padding: 3,
+  showBorder: true,
+};
+
 export interface SceneNode {
   id: string;
   type: ComponentType;
@@ -256,6 +298,9 @@ export interface SceneNode {
   opacity?: number;
   materialOverride?: MaterialOverrideType;
   renderOrder?: number;
+  textStyle?: TextStyle;
+  labelOffset?: Vec3;
+  labelManuallyPositioned?: boolean;
 }
 
 // --- Connection & Flow Engine Types ---
@@ -305,6 +350,19 @@ export interface FlowConfig {
   parallelOffset: number;
 }
 
+export interface PathTitleSettings {
+  visible: boolean;
+  text?: string;
+  position: number; // 0.08 - 0.92 along path
+  style?: TextStyle;
+  offset?: Vec3;
+  manuallyPositioned?: boolean;
+  // Backward-compatible direct fields synced with style
+  size?: number;
+  color?: string;
+  bgOpacity?: number;
+}
+
 export interface WorkspaceConnection {
   id: string;
   label: string;
@@ -321,6 +379,7 @@ export interface WorkspaceConnection {
   bidirectional: boolean;
   directionIndicator: 'forward' | 'bidirectional' | 'reverse';
   parallelOffset: number;
+  titleSettings?: PathTitleSettings;
   request: FlowConfig;
   response: FlowConfig;
   extraAnimations: FlowConfig[];
@@ -335,6 +394,7 @@ export interface SceneGroup {
   collapsed?: boolean;
   visible?: boolean;
   locked?: boolean;
+  textStyle?: TextStyle;
 }
 
 export interface ComponentTemplate {
@@ -369,11 +429,26 @@ export type TransformMode =
   | 'rotate'
   | 'scale'
   | 'universal'
-  | 'connect';
+  | 'connect'
+  | 'text'
+  | 'text_2d';
+
+export type LabelDisplayMode = 'all' | 'nodes' | 'selected' | 'none';
+export type SceneDimension = '3d' | '2d';
+
+export interface Scene3DSnapshot {
+  nodes: Record<string, { position: Vec3; rotation: Vec3; scale: Vec3 }>;
+  connections: Record<
+    string,
+    { pathGeometry: PathGeometryType; pathHeight: number; controlPoints: Vec3[] }
+  >;
+}
 
 export interface WorkspaceScene {
   id: string;
   name: string;
+  dimension?: SceneDimension;
+  saved3DLayout?: Scene3DSnapshot;
   nodes: SceneNode[];
   connections: WorkspaceConnection[];
   groups: SceneGroup[];
@@ -382,6 +457,9 @@ export interface WorkspaceScene {
   snapToGrid: boolean;
   showGrid: boolean;
   showLabels: boolean;
+  labelDisplayMode?: LabelDisplayMode;
+  defaultNodeLabelSize?: number;
+  defaultPathTitleSize?: number;
 }
 
 export interface WorkspaceProject {

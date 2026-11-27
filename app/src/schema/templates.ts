@@ -8,7 +8,9 @@ import {
   WorkspaceScene,
 } from '../types/workspace';
 
-const tid = (prefix: string, idx: number | string) => `${prefix}_auth_${idx}`;
+let templateUidSeq = 0;
+const tid = (prefix: string, idx: number | string) =>
+  `${prefix}_auth_${idx}_${Date.now().toString(36)}_${(++templateUidSeq).toString(36)}`;
 
 function makeNode(
   idx: number,
@@ -173,13 +175,13 @@ function makeConn(
  * Yellow path: Login <-> Registration -> form -> Route -> Verify Email -> Token (to User) & Route -> Device Setup -> Route -> Dashboard
  */
 export function buildAuthFlowTemplateScene(name = 'Auth Flow Template'): WorkspaceScene {
-  const user = makeNode(1, 'user_group', 'User', [-5.8, 0, -0.4], '#4ade80');
-  const login = makeNode(2, 'auth_service', 'Login', [-3.0, 0, -0.4], '#22c55e');
-  const registration = makeNode(3, 'auth_service', 'Registration', [-1.4, 0, -3.6], '#eab308');
-  const form = makeNode(4, 'frontend', 'form', [-0.2, 0, -0.4], '#34d399');
-  const verifyEmail = makeNode(5, 'worker', 'Verify Email', [3.1, 0, -0.4], '#eab308');
-  const deviceSetup = makeNode(6, 'mobile', 'Device Setup', [6.3, 0, -0.4], '#eab308');
-  const dashboard = makeNode(7, 'frontend', 'Dashboard', [6.3, 0, 2.7], '#22c55e');
+  const user = makeNode(1, 'user_group', 'User', [-6.0, 0, -0.4], '#4ade80');
+  const login = makeNode(2, 'auth_service', 'Login', [-3.1, 0, -0.4], '#22c55e');
+  const registration = makeNode(3, 'auth_service', 'Registration', [-1.5, 0, -3.7], '#eab308');
+  const form = makeNode(4, 'frontend', 'form', [-0.1, 0, -0.4], '#34d399');
+  const verifyEmail = makeNode(5, 'worker', 'Verify Email', [3.5, 0, -0.4], '#eab308');
+  const deviceSetup = makeNode(6, 'mobile', 'Device Setup', [7.0, 0, -0.4], '#eab308');
+  const dashboard = makeNode(7, 'frontend', 'Dashboard', [7.0, 0, 3.0], '#22c55e');
 
   const GREEN = '#22c55e';
   const YELLOW = '#eab308';
@@ -260,7 +262,7 @@ export function buildAuthFlowTemplateScene(name = 'Auth Flow Template'): Workspa
   connections[6].request.name = 'Signup Form';
 
   return {
-    id: `scene_auth_tpl_${Date.now().toString(36)}`,
+    id: tid('scene', 'tpl'),
     name,
     nodes,
     connections,
@@ -270,5 +272,8 @@ export function buildAuthFlowTemplateScene(name = 'Auth Flow Template'): Workspa
     snapToGrid: true,
     showGrid: true,
     showLabels: true,
+    labelDisplayMode: 'all',
+    defaultNodeLabelSize: 12,
+    defaultPathTitleSize: 12,
   };
 }

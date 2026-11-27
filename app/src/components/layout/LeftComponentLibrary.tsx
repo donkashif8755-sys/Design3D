@@ -6,7 +6,6 @@ import {
   ChevronRight,
   Cpu,
   Database,
-  Folder,
   Layers,
   Network,
   Plus,
@@ -135,6 +134,7 @@ export const LeftComponentLibrary: React.FC<LeftComponentLibraryProps> = ({
               color: 'var(--text-secondary)',
             }}
             title="Collapse sidebar"
+            aria-label="Collapse sidebar"
           >
             <ChevronLeft size={13} />
           </button>
@@ -162,6 +162,7 @@ export const LeftComponentLibrary: React.FC<LeftComponentLibraryProps> = ({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Filter 3D library..."
+                aria-label="Filter 3D library"
                 className="w-full bg-transparent outline-none text-[12px]"
                 style={{ color: 'var(--text-primary)' }}
               />

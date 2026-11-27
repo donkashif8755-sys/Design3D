@@ -17,10 +17,11 @@ import {
   Maximize2,
   Plus,
   Trash2,
+  Type,
   Ungroup,
   Unlock,
 } from 'lucide-react';
-import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { createId, useWorkspaceStore } from '../../store/useWorkspaceStore';
 
 interface MenuItemProps {
   label: string;
@@ -84,6 +85,8 @@ export const ContextMenu: React.FC = () => {
   const saveNodeAsTemplate = useWorkspaceStore((s) => s.saveNodeAsTemplate);
   const selectAll = useWorkspaceStore((s) => s.selectAll);
   const updateSceneSettings = useWorkspaceStore((s) => s.updateSceneSettings);
+  const setTransformMode = useWorkspaceStore((s) => s.setTransformMode);
+  const toggleSceneDimension = useWorkspaceStore((s) => s.toggleSceneDimension);
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -149,6 +152,23 @@ export const ContextMenu: React.FC = () => {
             onClick={() => runAndClose(() => triggerCameraCommand('fit'))}
           />
           <MenuItem
+            label="Place 3D Text Tool"
+            shortcut="T"
+            icon={<Type size={12} />}
+            onClick={() => runAndClose(() => setTransformMode('text'))}
+          />
+          <MenuItem
+            label="Place 2D Text Tool"
+            shortcut="Shift+T"
+            icon={<Type size={12} />}
+            onClick={() => runAndClose(() => setTransformMode('text_2d'))}
+          />
+          <MenuItem
+            label={activeScene.dimension === '2d' ? 'Convert Flow to 3D' : 'Convert Flow to 2D'}
+            icon={<Grid size={12} />}
+            onClick={() => runAndClose(toggleSceneDimension)}
+          />
+          <MenuItem
             label={activeScene.showGrid ? 'Hide Grid' : 'Show Grid'}
             icon={<Grid size={12} />}
             onClick={() =>
@@ -162,13 +182,19 @@ export const ContextMenu: React.FC = () => {
             label="Rename"
             shortcut="Enter"
             icon={<Edit3 size={12} />}
+            disabled={Boolean(targetNode?.locked || targetGroup?.locked)}
             onClick={() =>
               runAndClose(() => {
-                setLeftSidebarTab('layers');
+                if (targetNode?.locked || targetGroup?.locked) return;
                 if (contextMenu.targetId) {
+                  const kind = contextMenu.targetKind === 'group' ? 'group' : 'node';
+                  if (kind === 'group') {
+                    setLeftSidebarTab('layers');
+                  }
                   setRenamingTarget({
-                    kind: contextMenu.targetKind === 'group' ? 'group' : 'node',
+                    kind,
                     id: contextMenu.targetId,
+                    source: kind === 'group' ? 'layers' : 'viewport',
                   });
                 }
               })
@@ -197,6 +223,7 @@ export const ContextMenu: React.FC = () => {
             label="Delete"
             shortcut="Del"
             icon={<Trash2 size={12} />}
+            disabled={Boolean(targetNode?.locked || targetGroup?.locked)}
             danger
             onClick={() => runAndClose(deleteSelection)}
           />
@@ -286,13 +313,14 @@ export const ContextMenu: React.FC = () => {
                 <MenuItem
                   label="Add Server Layer"
                   icon={<Plus size={12} />}
+                  disabled={Boolean(targetNode.locked)}
                   onClick={() =>
                     runAndClose(() => {
-                      if (targetNode.config.kind !== 'server') return;
+                      if (targetNode.locked || targetNode.config.kind !== 'server') return;
                       const next = [
                         ...targetNode.config.layers,
                         {
-                          id: `layer_${Date.now().toString(36)}`,
+                          id: createId('layer'),
                           label: `Blade 0${targetNode.config.layers.length + 1}`,
                           color: '#453e56',
                           height: 0.26,
@@ -312,9 +340,10 @@ export const ContextMenu: React.FC = () => {
                 <MenuItem
                   label="Add Read Replica"
                   icon={<Plus size={12} />}
+                  disabled={Boolean(targetNode.locked)}
                   onClick={() =>
                     runAndClose(() => {
-                      if (targetNode.config.kind !== 'database') return;
+                      if (targetNode.locked || targetNode.config.kind !== 'database') return;
                       updateNodeConfig(targetNode.id, {
                         replicas: Math.min(4, (targetNode.config.replicas ?? 0) + 1),
                       });

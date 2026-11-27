@@ -18,9 +18,28 @@ Object.defineProperty(globalThis, 'localStorage', {
   configurable: true,
 });
 
-import { useWorkspaceStore } from '../store/useWorkspaceStore';
-import { applyEasing, buildConnectionPath, findClosestPortId, getPortWorldPosition } from './pathGeometry';
+import {
+  CORRUPTED_BACKUP_KEY,
+  recoverProjectsFromRaw,
+  useWorkspaceStore,
+} from '../store/useWorkspaceStore';
+import { buildAuthFlowTemplateScene } from '../schema/templates';
+import { applyEasing, buildConnectionPath, computeCornerResizeUpdates, findClosestPortId, getPortWorldPosition } from './pathGeometry';
 import { COMPONENT_SCHEMAS } from '../schema/componentRegistry';
+import { DEFAULT_TEXT_STYLE } from '../types/workspace';
+import { getNodeLocalBounds, getNodeWorldBox } from '../components/scene/SelectionBounds3D';
+import {
+  computeZoomLabelScale,
+  createDefaultAuthCamera,
+  estimateLabelSizePx,
+  getConnectionLabelPositions,
+  getNodeLabelPositions,
+  getNodeScreenFootprint,
+  projectPointToScreen,
+  resolveFixedAnchorLabelVisibility,
+  resolveLabelStyle,
+  resolveScreenLabelCollisions,
+} from './labelLayout';
 
 describe('NEXUS 3D Workspace Engine & Store', () => {
   beforeEach(() => {
@@ -211,14 +230,20 @@ describe('NEXUS 3D Workspace Engine & Store', () => {
     expect(useWorkspaceStore.getState().transformMode).toBe('translate');
     expect(useWorkspaceStore.getState().isSpaceHandActive).toBe(false);
 
-    // Batch update (multi-selection transform)
+    // Batch update (multi-selection transform): locked node stays fixed until explicitly unlocked
     store.updateNodesBatch([
       { id: a.id, patch: { position: [-4, 0, 1] } },
       { id: b.id, patch: { position: [4, 0, 1] } },
     ]);
-    const sceneAfterBatch = useWorkspaceStore.getState().getActiveScene();
-    expect(sceneAfterBatch.nodes.find((n) => n.id === a.id)!.position).toEqual([-4, 0, 1]);
+    let sceneAfterBatch = useWorkspaceStore.getState().getActiveScene();
+    expect(sceneAfterBatch.nodes.find((n) => n.id === a.id)!.position).toEqual([-2, 0, 0]);
     expect(sceneAfterBatch.nodes.find((n) => n.id === b.id)!.position).toEqual([4, 0, 1]);
+
+    store.toggleNodeLock(a.id);
+    store.updateNodesBatch([{ id: a.id, patch: { position: [-4, 0, 1] } }]);
+    sceneAfterBatch = useWorkspaceStore.getState().getActiveScene();
+    expect(sceneAfterBatch.nodes.find((n) => n.id === a.id)!.position).toEqual([-4, 0, 1]);
+    store.toggleNodeLock(a.id);
 
     // Select All ignores locked/hidden nodes
     store.selectAll();
@@ -244,5 +269,653 @@ describe('NEXUS 3D Workspace Engine & Store', () => {
     const routeFlows = scene.connections.filter((c) => c.request.payloadLabel === 'Route');
     expect(tokenFlows).toHaveLength(2);
     expect(routeFlows).toHaveLength(4);
+  });
+
+  it('Phase 1: consumes fit-to-scene command once, selects/hovers paths, and configures/applies path title size with undo', () => {
+    const store = useWorkspaceStore.getState();
+    store.loadAuthFlowTemplate(false);
+
+    // Fit command triggers once and clears cleanly without re-firing on selection change
+    store.triggerCameraCommand('fit');
+    const cmd = useWorkspaceStore.getState().cameraCommand;
+    expect(cmd?.type).toBe('fit');
+    store.clearCameraCommand();
+    expect(useWorkspaceStore.getState().cameraCommand).toBeNull();
+
+    // Selecting a node/path does NOT recreate cameraCommand
+    const firstConn = useWorkspaceStore.getState().getActiveScene().connections[0];
+    store.selectConnection(firstConn.id);
+    expect(useWorkspaceStore.getState().selectedConnectionId).toBe(firstConn.id);
+    expect(useWorkspaceStore.getState().cameraCommand).toBeNull();
+
+    // Hover state & clearSelection
+    store.setHoveredConnection(firstConn.id);
+    expect(useWorkspaceStore.getState().hoveredConnectionId).toBe(firstConn.id);
+    store.clearSelection();
+    expect(useWorkspaceStore.getState().selectedConnectionId).toBeNull();
+
+    // Per-path title customization & Apply to all paths (with undo & export/import)
+    store.updateConnection(firstConn.id, {
+      titleSettings: {
+        visible: true,
+        text: 'Auth Token',
+        size: 18,
+        color: '#22c55e',
+        bgOpacity: 0.75,
+        position: 0.35,
+      },
+    });
+    expect(useWorkspaceStore.getState().getActiveScene().connections[0].titleSettings?.size).toBe(18);
+
+    store.applyTitleSizeToAllPaths(22);
+    const updatedScene = useWorkspaceStore.getState().getActiveScene();
+    expect(updatedScene.defaultPathTitleSize).toBe(22);
+    expect(updatedScene.connections.every((c) => c.titleSettings?.size === 22)).toBe(true);
+
+    // Undo restores previous sizes
+    store.undo();
+    const afterUndo = useWorkspaceStore.getState().getActiveScene();
+    expect(afterUndo.connections[0].titleSettings?.size).toBe(18);
+  });
+
+  it('supports inline rename everywhere with single undo step, TextStyle defaults, and isEditingText guard', () => {
+    const store = useWorkspaceStore.getState();
+    const n1 = store.addNode('server', [0, 0, 0]);
+    const n2 = store.addNode('text_object', [4, 0, 0]);
+    store.startConnecting(n1.id, 'east');
+    const conn = store.completeConnection(n2.id, 'west');
+    expect(conn).not.toBeNull();
+
+    store.setIsEditingText(true);
+    expect(useWorkspaceStore.getState().isEditingText).toBe(true);
+    store.setIsEditingText(false);
+
+    // Rename node syncs text_object content and connection labels in 1 undo step
+    const pastBefore = useWorkspaceStore.getState().past.length;
+    store.renameNode(n2.id, 'Greeting Title');
+    let scene = useWorkspaceStore.getState().getActiveScene();
+    const updatedN2 = scene.nodes.find((n) => n.id === n2.id)!;
+    expect(updatedN2.name).toBe('Greeting Title');
+    if (updatedN2.config.kind === 'custom') {
+      expect(updatedN2.config.textContent).toBe('Greeting Title');
+    }
+    expect(scene.connections[0].label).toContain('Greeting Title');
+    expect(useWorkspaceStore.getState().past.length).toBe(pastBefore + 1);
+
+    // Empty name is ignored
+    store.renameNode(n2.id, '   ');
+    expect(useWorkspaceStore.getState().getActiveScene().nodes.find((n) => n.id === n2.id)?.name).toBe('Greeting Title');
+
+    // Rename path title in 1 undo step
+    store.renamePathTitle(conn!.id, 'REST Call');
+    scene = useWorkspaceStore.getState().getActiveScene();
+    expect(scene.connections[0].titleSettings?.text).toBe('REST Call');
+
+    // Undo restores previous path title & node name cleanly
+    store.undo();
+    expect(useWorkspaceStore.getState().getActiveScene().connections[0].titleSettings?.text).toBe('Payload');
+    store.undo();
+    expect(useWorkspaceStore.getState().getActiveScene().nodes.find((n) => n.id === n2.id)?.name).not.toBe('Greeting Title');
+  });
+
+  it('supports node & path TextStyle boxWidth, padding, border, visibility, separate defaults, reset position, and undo', () => {
+    const store = useWorkspaceStore.getState();
+    store.loadAuthFlowTemplate(false);
+    let scene = useWorkspaceStore.getState().getActiveScene();
+    expect(scene.defaultNodeLabelSize).toBe(12);
+    expect(scene.defaultPathTitleSize).toBe(12);
+    expect(DEFAULT_TEXT_STYLE.size).toBe(12);
+    expect(DEFAULT_TEXT_STYLE.padding).toBe(3);
+
+    const firstNode = scene.nodes[0];
+    store.updateNodeTextStyle(firstNode.id, {
+      size: 22,
+      boxWidth: 110,
+      padding: 6,
+      showBorder: false,
+      visible: true,
+      italic: true,
+      color: '#ffffff',
+      colorOpacity: 0.75,
+      align: 'left',
+      vAlign: 'top',
+      bgOpacity: 0.6,
+    });
+    scene = useWorkspaceStore.getState().getActiveScene();
+    expect(scene.nodes[0].textStyle?.size).toBe(22);
+    expect(scene.nodes[0].textStyle?.boxWidth).toBe(110);
+    expect(scene.nodes[0].textStyle?.padding).toBe(6);
+    expect(scene.nodes[0].textStyle?.showBorder).toBe(false);
+    expect(scene.nodes[0].textStyle?.color).toBe('#ffffff');
+    expect(scene.nodes[0].textStyle?.colorOpacity).toBe(0.75);
+    expect(scene.nodes[0].textStyle?.align).toBe('left');
+    expect(scene.nodes[0].textStyle?.vAlign).toBe('top');
+
+    // Apply separate default sizes to all nodes vs all paths
+    store.applyTextSizeToAllNodes(14);
+    scene = useWorkspaceStore.getState().getActiveScene();
+    expect(scene.defaultNodeLabelSize).toBe(14);
+    expect(scene.nodes.every((n) => n.textStyle?.size === 14)).toBe(true);
+    expect(scene.defaultPathTitleSize).toBe(12);
+
+    // Undo restores previous defaultNodeLabelSize and node text sizes
+    store.undo();
+    scene = useWorkspaceStore.getState().getActiveScene();
+    expect(scene.defaultNodeLabelSize).toBe(12);
+    expect(scene.nodes[0].textStyle?.size).toBe(22);
+
+    // Label display mode persisted in undo/redo
+    store.updateSceneSettings({ labelDisplayMode: 'nodes' }, true);
+    expect(useWorkspaceStore.getState().getActiveScene().labelDisplayMode).toBe('nodes');
+    store.undo();
+    expect(useWorkspaceStore.getState().getActiveScene().labelDisplayMode).toBe('all');
+
+    // Manual label position preserved by Auto Arrange and cleared by Reset position
+    store.updateNodeLabelPlacement(firstNode.id, [1.5, 0.8, -0.5], true, true);
+    store.autoArrangeLabels(createDefaultAuthCamera(), 1280, 720);
+    scene = useWorkspaceStore.getState().getActiveScene();
+    expect(scene.nodes[0].labelOffset).toEqual([1.5, 0.8, -0.5]);
+    expect(scene.nodes[0].labelManuallyPositioned).toBe(true);
+
+    store.resetNodeLabelPosition(firstNode.id);
+    scene = useWorkspaceStore.getState().getActiveScene();
+    expect(scene.nodes[0].labelOffset).toBeUndefined();
+    expect(scene.nodes[0].labelManuallyPositioned).toBe(false);
+  });
+
+  it('places Auth Flow labels above nodes, scales with zoom safely, and avoids overlaps in default view', () => {
+    const store = useWorkspaceStore.getState();
+    store.loadAuthFlowTemplate(false);
+    const scene = useWorkspaceStore.getState().getActiveScene();
+
+    expect(computeZoomLabelScale(40, false)).toBeGreaterThanOrEqual(0.72);
+    expect(computeZoomLabelScale(3, false)).toBeLessThanOrEqual(1.25);
+
+    const vw = 1280;
+    const vh = 720;
+    const camera = createDefaultAuthCamera(vw / vh);
+    const footprints = scene.nodes
+      .map((n) => getNodeScreenFootprint(n, camera, vw, vh))
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    const candidates = [];
+    for (const n of scene.nodes) {
+      const { anchor } = getNodeLabelPositions(n);
+      expect(anchor[1]).toBeGreaterThan(n.position[1] + 0.8);
+      const scr = projectPointToScreen(anchor, camera, vw, vh);
+      const scale = computeZoomLabelScale(
+        camera.position.distanceTo(new THREE.Vector3(...anchor)),
+        false
+      );
+      const style = resolveLabelStyle(n.textStyle, scene.defaultNodeLabelSize ?? 12);
+      const sz = estimateLabelSizePx(n.name, style, scale);
+      candidates.push({
+        key: `node:${n.id}`,
+        kind: 'node' as const,
+        nodeId: n.id,
+        screenX: scr.x,
+        screenY: scr.y,
+        width: sz.width,
+        height: sz.height,
+        selected: false,
+        hovered: false,
+        editing: false,
+        manuallyPositioned: false,
+        zoomScale: scale,
+      });
+    }
+    for (const c of scene.connections) {
+      const txt = c.titleSettings?.text ?? c.request.payloadLabel;
+      if (!txt) continue;
+      const pos = getConnectionLabelPositions(c, scene.nodes);
+      if (!pos) continue;
+      const scr = projectPointToScreen(pos.labelPos, camera, vw, vh);
+      const scale = computeZoomLabelScale(
+        camera.position.distanceTo(new THREE.Vector3(...pos.labelPos)),
+        false
+      );
+      const style = resolveLabelStyle(c.titleSettings?.style, scene.defaultPathTitleSize ?? 12);
+      const sz = estimateLabelSizePx(txt, style, scale);
+      candidates.push({
+        key: `path:${c.id}`,
+        kind: 'path' as const,
+        screenX: scr.x,
+        screenY: scr.y,
+        width: sz.width,
+        height: sz.height,
+        selected: false,
+        hovered: false,
+        editing: false,
+        manuallyPositioned: false,
+        zoomScale: scale,
+      });
+    }
+
+    const fixed = resolveFixedAnchorLabelVisibility(candidates, footprints);
+    expect(Object.values(fixed).every((r) => r.dxPx === 0 && r.dyPx === 0)).toBe(true);
+
+    const resolved = resolveScreenLabelCollisions(candidates, footprints);
+    const visibleRects = candidates
+      .filter((c) => !resolved[c.key]?.hiddenByCrowding)
+      .map((c) => {
+        const res = resolved[c.key];
+        const cx = c.screenX + res.dxPx;
+        const cy = c.screenY + res.dyPx;
+        return {
+          key: c.key,
+          left: cx - c.width * 0.5,
+          right: cx + c.width * 0.5,
+          top: cy - c.height * 0.5,
+          bottom: cy + c.height * 0.5,
+        };
+      });
+
+    // No two visible labels overlap
+    for (let i = 0; i < visibleRects.length; i++) {
+      for (let j = i + 1; j < visibleRects.length; j++) {
+        const a = visibleRects[i];
+        const b = visibleRects[j];
+        const overlaps = !(
+          a.right <= b.left ||
+          a.left >= b.right ||
+          a.bottom <= b.top ||
+          a.top >= b.bottom
+        );
+        expect(overlaps).toBe(false);
+      }
+      // No visible label covers any node footprint
+      for (const nr of footprints) {
+        const a = visibleRects[i];
+        const coversNode = !(
+          a.right <= nr.left ||
+          a.left >= nr.right ||
+          a.bottom <= nr.top ||
+          a.top >= nr.bottom
+        );
+        expect(coversNode).toBe(false);
+      }
+    }
+  });
+
+  it('Stage 1: preserves corrupted storage backups, normalizes legacy imports, and rejects invalid JSON safely', () => {
+    const store = useWorkspaceStore.getState();
+    const initialCount = store.projects.length;
+    const initialActive = store.activeProjectId;
+
+    // 1. Corrupted raw storage is backed up without wiping
+    const corruptedRaw = '{bad-json';
+    const recovered = recoverProjectsFromRaw(corruptedRaw);
+    expect(recovered.projects.length).toBe(1);
+    expect(recovered.corruptedBackupRaw).toBe(corruptedRaw);
+    expect(recovered.recoveryNotice).toBeTruthy();
+    expect(localStorage.getItem(CORRUPTED_BACKUP_KEY)).toBe(corruptedRaw);
+
+    // 2. Partial/legacy storage format recovers user projects & nodes without loss
+    const legacyStorage = JSON.stringify({
+      projects: [
+        {
+          id: 'legacy_p1',
+          name: 'Legacy User Project',
+          scenes: [
+            {
+              id: 'legacy_s1',
+              name: 'Auth Flow Template',
+              nodes: [{ id: 'n_user', type: 'server', name: 'My Server', position: [1, 0, 2] }],
+              connections: [],
+            },
+          ],
+        },
+      ],
+    });
+    const legacyRecovered = recoverProjectsFromRaw(legacyStorage);
+    expect(legacyRecovered.recoveryNotice).toBeNull();
+    expect(legacyRecovered.projects[0].name).toBe('Legacy User Project');
+    expect(legacyRecovered.projects[0].componentTemplates).toEqual([]);
+    expect(legacyRecovered.projects[0].connectionPresets).toEqual([]);
+    expect(legacyRecovered.projects[0].scenes[0].nodes[0].ports.length).toBeGreaterThan(0);
+
+    // 3. Invalid imports return clear errors and leave store untouched
+    expect(store.importProjectJSON('').ok).toBe(false);
+    expect(store.importProjectJSON('{invalid').ok).toBe(false);
+    expect(store.importProjectJSON(JSON.stringify({ scenes: [] })).ok).toBe(false);
+    expect(
+      store.importProjectJSON(JSON.stringify({ scenes: [{ name: 'Bad', nodes: 'not-array' }] })).ok
+    ).toBe(false);
+    expect(useWorkspaceStore.getState().projects.length).toBe(initialCount);
+    expect(useWorkspaceStore.getState().activeProjectId).toBe(initialActive);
+
+    // 4. Backward-compatible partial JSON import succeeds and normalizes missing arrays
+    const partialImport = JSON.stringify({
+      name: 'Partial Legacy Import',
+      scenes: [
+        {
+          id: 's1',
+          name: 'Main',
+          nodes: [{ id: 'n1', type: 'redis', name: 'Cache', position: [0, 0, 0] }],
+          connections: [],
+        },
+      ],
+    });
+    const okRes = store.importProjectJSON(partialImport);
+    expect(okRes.ok).toBe(true);
+    const importedProj = useWorkspaceStore.getState().getActiveProject();
+    expect(importedProj.componentTemplates).toEqual([]);
+    expect(importedProj.connectionPresets).toEqual([]);
+    expect(importedProj.scenes[0].nodes[0].ports.length).toBeGreaterThan(0);
+  });
+
+  it('Stage 1: isolates duplicateScene IDs, clears stale connectingFrom, protects locked nodes, and guards zero-length paths', () => {
+    const store = useWorkspaceStore.getState();
+    const n1 = store.addNode('server', [0, 0, 0]);
+    const n2 = store.addNode('postgresql', [4, 0, 0]);
+    store.selectNode(n1.id, false);
+    store.selectNode(n2.id, true);
+    store.groupSelection();
+    store.startConnecting(n1.id, 'east');
+
+    // duplicateScene resets transient state & generates unique IDs
+    const origScene = useWorkspaceStore.getState().getActiveScene();
+    store.duplicateScene(origScene.id);
+    const dupState = useWorkspaceStore.getState();
+    const dupScene = dupState.getActiveScene();
+    expect(dupScene.id).not.toBe(origScene.id);
+    expect(dupScene.nodes[0].id).not.toBe(origScene.nodes[0].id);
+    expect(dupScene.groups[0].id).not.toBe(origScene.groups[0].id);
+    expect(dupState.selectedGroupIds).toEqual([]);
+    expect(dupState.connectingFrom).toBeNull();
+
+    // completeConnection clears connectingFrom if source node does not exist in active scene
+    store.startConnecting('missing_node_id', 'east');
+    expect(store.completeConnection(dupScene.nodes[0].id, 'west')).toBeNull();
+    expect(useWorkspaceStore.getState().connectingFrom).toBeNull();
+
+    // Locked nodes cannot be deleted via deleteSelection
+    const unlocked = store.addNode('redis', [-3, 0, 0]);
+    const locked = store.addNode('firewall', [3, 0, 0]);
+    store.toggleNodeLock(locked.id);
+    store.setSelectedNodes([unlocked.id, locked.id]);
+    store.deleteSelection();
+    const afterDelNodes = useWorkspaceStore.getState().getActiveScene().nodes;
+    expect(afterDelNodes.some((n) => n.id === unlocked.id)).toBe(false);
+    expect(afterDelNodes.some((n) => n.id === locked.id)).toBe(true);
+
+    // Zero-length coincident endpoints never produce NaN tangents/points
+    const samePt = new THREE.Vector3(1, 0.4, 1);
+    for (const geom of ['straight', 'curved', 'bezier', 'multi_bend'] as const) {
+      const res = buildConnectionPath(samePt, samePt, geom, 0, 0, []);
+      const pt = res.curve.getPointAt(0.5);
+      const tan = res.curve.getTangentAt(0.95);
+      expect(Number.isFinite(pt.x) && Number.isFinite(pt.y) && Number.isFinite(pt.z)).toBe(true);
+      expect(Number.isFinite(tan.x) && Number.isFinite(tan.y) && Number.isFinite(tan.z)).toBe(true);
+    }
+
+    // Consecutive template builds generate distinct IDs
+    const t1 = buildAuthFlowTemplateScene('T1');
+    const t2 = buildAuthFlowTemplateScene('T2');
+    expect(t1.id).not.toBe(t2.id);
+    expect(t1.nodes[0].id).not.toBe(t2.nodes[0].id);
+    expect(t1.connections[0].id).not.toBe(t2.connections[0].id);
+  });
+
+  it('Stage 2: enforces single authoritative timeline clock, speed, scrub, duration, long flows, and camera mode trigger isolation', () => {
+    const store = useWorkspaceStore.getState();
+
+    // Pause freezes exact frame and advanceTime does not move while paused
+    store.pause();
+    store.setCurrentTime(3.25);
+    store.advanceTime(0.5);
+    expect(useWorkspaceStore.getState().currentTime).toBeCloseTo(3.25, 5);
+
+    // Resume continues without jump; delta > 0.1 is clamped to 0.1; speedMultiplier applies cleanly
+    store.setSpeedMultiplier(2);
+    store.play();
+    store.advanceTime(0.05);
+    expect(useWorkspaceStore.getState().currentTime).toBeCloseTo(3.35, 5);
+    store.advanceTime(2.5); // clamped to 0.1 * 2 = 0.2
+    expect(useWorkspaceStore.getState().currentTime).toBeCloseTo(3.55, 5);
+
+    // Scrubbing works while playing and clamps to [0, timelineDuration]
+    store.setCurrentTime(999);
+    expect(useWorkspaceStore.getState().currentTime).toBe(useWorkspaceStore.getState().timelineDuration);
+    store.setCurrentTime(-5);
+    expect(useWorkspaceStore.getState().currentTime).toBe(0);
+
+    // Non-looping play stops at timelineDuration and replays from 0 when play() is clicked again
+    store.setLoopPlayback(false);
+    store.setTimelineDuration(5);
+    store.setSpeedMultiplier(1);
+    store.setCurrentTime(4.95);
+    store.play();
+    store.advanceTime(0.1);
+    expect(useWorkspaceStore.getState().playbackState).toBe('paused');
+    expect(useWorkspaceStore.getState().currentTime).toBe(5);
+    store.play();
+    expect(useWorkspaceStore.getState().playbackState).toBe('playing');
+    expect(useWorkspaceStore.getState().currentTime).toBe(0);
+
+    // Reset restores currentTime = 0 and stops playback
+    store.stop();
+    expect(useWorkspaceStore.getState().playbackState).toBe('stopped');
+    expect(useWorkspaceStore.getState().currentTime).toBe(0);
+
+    // setTimelineDuration clamps [1, 300] and clamps currentTime
+    store.setCurrentTime(4);
+    store.setTimelineDuration(2.5);
+    expect(useWorkspaceStore.getState().timelineDuration).toBe(2.5);
+    expect(useWorkspaceStore.getState().currentTime).toBe(2.5);
+    store.setTimelineDuration(999);
+    expect(useWorkspaceStore.getState().timelineDuration).toBe(300);
+
+    // Long flow delay + effectiveDuration (= duration / max(0.15, speed * 0.5)) expands timelineDuration
+    store.setTimelineDuration(6);
+    const n1 = store.addNode('server', [-4, 0, 0]);
+    const n2 = store.addNode('postgresql', [4, 0, 0]);
+    store.startConnecting(n1.id, 'east');
+    const conn = store.completeConnection(n2.id, 'west')!;
+    expect(conn).not.toBeNull();
+    store.updateConnectionFlow(conn.id, 'request', conn.request.id, { delay: 12, duration: 8, speed: 1 });
+    expect(useWorkspaceStore.getState().timelineDuration).toBe(28);
+    store.setTimelineDuration(6);
+    store.updateConnectionFlow(conn.id, 'request', conn.request.id, { delay: 12, duration: 8, speed: 2 });
+    expect(useWorkspaceStore.getState().timelineDuration).toBe(20);
+
+    // setCameraMode switches mode without incrementing cameraTrigger
+    const triggerBefore = useWorkspaceStore.getState().cameraTrigger;
+    store.setCameraMode('orthographic');
+    expect(useWorkspaceStore.getState().cameraMode).toBe('orthographic');
+    expect(useWorkspaceStore.getState().cameraTrigger).toBe(triggerBefore);
+    store.setCameraMode('perspective');
+    expect(useWorkspaceStore.getState().cameraMode).toBe('perspective');
+    expect(useWorkspaceStore.getState().cameraTrigger).toBe(triggerBefore);
+  });
+
+  it('Stage 3: verifies LayersPanel single-select vs viewport Ctrl+Click, anchored corner resize, view-space clipping, and title metadata preservation', () => {
+    const store = useWorkspaceStore.getState();
+    const a = store.addNode('server', [-3, 0, 0]);
+    const b = store.addNode('postgresql', [3, 0, 0]);
+    const c = store.addNode('redis', [0, 0, 3]);
+
+    // LayersPanel normal click (deep=true, toggleUngrouped=false) replaces selection with single node
+    store.selectNode(a.id, false);
+    store.selectNode(b.id, { additive: false, deep: true, toggleUngrouped: false });
+    expect(useWorkspaceStore.getState().selectedNodeIds).toEqual([b.id]);
+
+    // Existing viewport Ctrl+Click behavior (deep=true, default toggleUngrouped=true) keeps toggling ungrouped nodes
+    store.selectNode(a.id, { additive: false, deep: true });
+    expect(useWorkspaceStore.getState().selectedNodeIds).toEqual([b.id, a.id]);
+
+    // Shift+Click additive works cleanly
+    store.selectNode(c.id, { additive: true, deep: false });
+    expect(useWorkspaceStore.getState().selectedNodeIds).toEqual([b.id, a.id, c.id]);
+
+    // Opposite-corner-anchored resize keeps min edge fixed when dragging +X/+Z corner
+    const updatesPlus = computeCornerResizeUpdates({
+      startMin: [1, 0, 1],
+      startMax: [3, 1, 3],
+      cornerSign: [1, 1],
+      hitPoint: [5, 0, 5],
+      uniform: false,
+      snapToGrid: false,
+      startNodes: [{ id: a.id, position: [2, 0, 2], scale: [1, 1, 1] }],
+    });
+    expect(updatesPlus[0].patch.scale).toEqual([2, 1, 2]);
+    // With center shifted to (3, 0, 3) and half-width doubled to 2, minX remains 3 - 2 = 1
+    expect(updatesPlus[0].patch.position).toEqual([3, 0, 3]);
+
+    // Dragging -X/-Z corner anchors max edge (3, 3)
+    const updatesMinus = computeCornerResizeUpdates({
+      startMin: [1, 0, 1],
+      startMax: [3, 1, 3],
+      cornerSign: [-1, -1],
+      hitPoint: [-1, 0, -1],
+      uniform: false,
+      snapToGrid: false,
+      startNodes: [{ id: a.id, position: [2, 0, 2], scale: [1, 1, 1] }],
+    });
+    expect(updatesMinus[0].patch.scale).toEqual([2, 1, 2]);
+    // With center shifted to (1, 0, 1) and half-width doubled to 2, maxX remains 1 + 2 = 3
+    expect(updatesMinus[0].patch.position).toEqual([1, 0, 1]);
+
+    // View-space near-plane clipping (AUDIT-015)
+    const cam = new THREE.PerspectiveCamera(45, 1280 / 720, 0.5, 100);
+    cam.position.set(0, 1.5, 0);
+    cam.lookAt(0, 1.5, -10);
+    cam.updateMatrixWorld(true);
+
+    // Point behind camera is strictly hidden
+    const behind = projectPointToScreen([0, 1.5, 5], cam, 1280, 720);
+    expect(behind.visible).toBe(false);
+
+    // Node straddling near plane (center near z=0, extending in front z<0 and behind z>0) produces valid clipped rect
+    const straddling = store.addNode('server', [0, 0.5, 0]);
+    store.updateNode(straddling.id, { scale: [1, 1, 4] }, false);
+    const updatedStraddle = useWorkspaceStore.getState().getActiveScene().nodes.find((n) => n.id === straddling.id)!;
+    const straddleFootprint = getNodeScreenFootprint(updatedStraddle, cam, 1280, 720);
+    expect(straddleFootprint).not.toBeNull();
+    expect(Number.isFinite(straddleFootprint!.left) && Number.isFinite(straddleFootprint!.right)).toBe(true);
+
+    // Node completely behind camera returns null footprint
+    const behindNode = store.addNode('redis', [0, 0.5, 8]);
+    expect(getNodeScreenFootprint(behindNode, cam, 1280, 720)).toBeNull();
+
+    // Path title metadata preservation: applyTitleSizeToAllPaths does not materialize labels on untitled connections
+    store.startConnecting(a.id, 'east');
+    const conn = store.completeConnection(b.id, 'west')!;
+    store.updateConnection(conn.id, { titleSettings: undefined }, false);
+    store.applyTitleSizeToAllPaths(16);
+    const connAfterSize = useWorkspaceStore.getState().getActiveScene().connections.find((x) => x.id === conn.id)!;
+    expect(connAfterSize.titleSettings?.text).toBeUndefined();
+    expect(connAfterSize.titleSettings?.size).toBe(16);
+
+    // renamePathTitle preserves offset and manuallyPositioned
+    store.updateConnection(conn.id, {
+      titleSettings: {
+        ...connAfterSize.titleSettings,
+        visible: true,
+        position: connAfterSize.titleSettings?.position ?? 0.5,
+        offset: [0.5, 0.8, -0.2],
+        manuallyPositioned: true,
+      },
+    });
+    store.renamePathTitle(conn.id, 'Auth RPC');
+    const connAfterRename = useWorkspaceStore.getState().getActiveScene().connections.find((x) => x.id === conn.id)!;
+    expect(connAfterRename.titleSettings?.text).toBe('Auth RPC');
+    expect(connAfterRename.titleSettings?.offset).toEqual([0.5, 0.8, -0.2]);
+    expect(connAfterRename.titleSettings?.manuallyPositioned).toBe(true);
+  });
+
+  it('Stage 4: enforces full locked component immutability until explicit unlock while remaining selectable', () => {
+    const store = useWorkspaceStore.getState();
+    const srv = store.addNode('server', [1, 0, 2]);
+    store.toggleNodeLock(srv.id);
+
+    // Remains selectable for inspection
+    store.clearSelection();
+    store.selectNode(srv.id, false);
+    expect(useWorkspaceStore.getState().selectedNodeIds).toEqual([srv.id]);
+
+    // Position, transform, config, rename, text style, label placement, and deletion are blocked while locked
+    store.updateNode(srv.id, { position: [9, 0, 9], scale: [2, 2, 2], opacity: 0.3 }, true);
+    store.updateNodesBatch([{ id: srv.id, patch: { position: [5, 0, 5] } }], true);
+    store.updateNodeConfig(srv.id, { cpuCores: 64 }, true);
+    store.renameNode(srv.id, 'HackedName');
+    store.updateNodeTextStyle(srv.id, { size: 28 }, true);
+    store.updateNodeLabelPlacement(srv.id, [1, 2, 3], true, true);
+    store.deleteSelection();
+
+    const lockedNode = useWorkspaceStore.getState().getActiveScene().nodes.find((n) => n.id === srv.id)!;
+    expect(lockedNode).toBeDefined();
+    expect(lockedNode.locked).toBe(true);
+    expect(lockedNode.position).toEqual([1, 0, 2]);
+    expect(lockedNode.scale).toEqual([1, 1, 1]);
+    expect(lockedNode.name).toBe(srv.name);
+    expect(lockedNode.config.kind === 'server' && lockedNode.config.cpuCores).not.toBe(64);
+    expect(lockedNode.labelOffset).toBeUndefined();
+
+    // Visibility toggle and explicit unlock remain permitted
+    store.updateNode(srv.id, { visible: false }, true);
+    expect(useWorkspaceStore.getState().getActiveScene().nodes.find((n) => n.id === srv.id)?.visible).toBe(false);
+    store.updateNode(srv.id, { locked: false }, true);
+    expect(useWorkspaceStore.getState().getActiveScene().nodes.find((n) => n.id === srv.id)?.locked).toBe(false);
+
+    // Once unlocked, edits succeed normally
+    store.updateNode(srv.id, { position: [4, 0, 6] }, true);
+    expect(useWorkspaceStore.getState().getActiveScene().nodes.find((n) => n.id === srv.id)?.position).toEqual([4, 0, 6]);
+  });
+
+  it('Stage 5: prevents self-child group drop corruption in moveLayerItem', () => {
+    const store = useWorkspaceStore.getState();
+    const n1 = store.addNode('server', [0, 0, 0]);
+    const n2 = store.addNode('postgresql', [4, 0, 0]);
+    const outsider = store.addNode('redis', [8, 0, 0]);
+    store.setSelectedNodes([n1.id, n2.id]);
+    store.groupSelection();
+
+    const beforeScene = useWorkspaceStore.getState().getActiveScene();
+    const grp = beforeScene.groups[0];
+    const orderBefore = [...(beforeScene.layerOrder ?? [])];
+    expect(orderBefore[0]).toBe(grp.id);
+    expect(orderBefore).toContain(outsider.id);
+
+    // Dropping a group onto one of its own child nodes must be a safe no-op
+    store.moveLayerItem(grp.id, 'group', n1.id, 'node', 'after');
+    const afterScene = useWorkspaceStore.getState().getActiveScene();
+    expect(afterScene.layerOrder).toEqual(orderBefore);
+    expect(afterScene.groups[0].nodeIds).toEqual([n1.id, n2.id]);
+  });
+
+  it('TEXT TOOL (T): places 3D text at any XYZ point, opens inline edit, switches to universal gizmo, and transforms across all XYZ dimensions & rotations', () => {
+    const store = useWorkspaceStore.getState();
+    store.setTransformMode('text');
+    expect(useWorkspaceStore.getState().transformMode).toBe('text');
+
+    // Place on an elevated surface at [2.4, 1.35, -1.7] with grid snap on -> XZ snaps to 0.5m step, Y preserves 1.35m elevation
+    const txt = store.placeTextNode([2.4, 1.35, -1.7], { initialText: 'Edge Gateway' });
+    expect(txt.type).toBe('text_object');
+    expect(txt.position).toEqual([2.5, 1.35, -1.5]);
+    expect(txt.name).toBe('Edge Gateway');
+    expect(txt.config.kind === 'custom' && txt.config.textContent).toBe('Edge Gateway');
+
+    const afterPlace = useWorkspaceStore.getState();
+    expect(afterPlace.transformMode).toBe('universal');
+    expect(afterPlace.selectedNodeIds).toEqual([txt.id]);
+    expect(afterPlace.renamingTarget).toEqual({ kind: 'node', id: txt.id, source: 'viewport' });
+
+    // Free Alt bypass preserves exact fractional XZ & Y coordinates
+    const freeTxt = store.placeTextNode([3.17, 2.25, -4.42], { bypassSnap: true, startEditing: false });
+    expect(freeTxt.position).toEqual([3.17, 2.25, -4.42]);
+
+    // Modify W/H/D dimensions & XYZ rotation/scale like any 3D component
+    store.updateNodeConfig(txt.id, { width: 3.2, height: 1.1, depth: 0.8 }, true);
+    store.updateNode(txt.id, { rotation: [0.4, 1.2, -0.3], scale: [1.5, 1.2, 2.0] }, true);
+    const updated = useWorkspaceStore.getState().getActiveScene().nodes.find((n) => n.id === txt.id)!;
+    expect(updated.rotation).toEqual([0.4, 1.2, -0.3]);
+    expect(updated.scale).toEqual([1.5, 1.2, 2.0]);
+    const localBounds = getNodeLocalBounds(updated);
+    expect(localBounds.max[0] - localBounds.min[0]).toBeCloseTo(3.36, 2);
+    expect(localBounds.max[1] - localBounds.min[1]).toBeCloseTo(1.24, 2);
+    expect(localBounds.max[2] - localBounds.min[2]).toBeCloseTo(0.48, 2);
+    const worldBox = getNodeWorldBox(updated);
+    expect(worldBox.max.y).toBeGreaterThan(updated.position[1] + 1);
   });
 });

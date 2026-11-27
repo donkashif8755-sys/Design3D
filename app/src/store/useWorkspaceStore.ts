@@ -6,9 +6,15 @@ import {
   ComponentTemplate,
   ComponentType,
   ConnectionPreset,
+  DEFAULT_TEXT_STYLE,
   FlowConfig,
+  LabelDisplayMode,
+  PathGeometryType,
+  Scene3DSnapshot,
+  SceneDimension,
   SceneGroup,
   SceneNode,
+  TextStyle,
   TransformMode,
   Vec3,
   WorkspaceConnection,
@@ -17,12 +23,19 @@ import {
 } from '../types/workspace';
 import { COMPONENT_SCHEMAS } from '../schema/componentRegistry';
 import { buildAuthFlowTemplateScene } from '../schema/templates';
+import { computeAutoArrangedScene, getActiveViewport } from '../engine/labelLayout';
+import type * as THREE from 'three';
 
-const STORAGE_KEY = 'nexus_3d_workspace_projects_v1';
+export const STORAGE_KEY = 'nexus_3d_workspace_projects_v1';
+export const CORRUPTED_BACKUP_KEY = 'nexus_3d_workspace_projects_v1_corrupted_backup';
 const THEME_KEY = 'nexus_3d_theme_v1';
 
+let nextUidSeq = 1;
 const uid = (prefix: string) =>
-  `${prefix}_${Math.random().toString(36).slice(2, 8)}_${Date.now().toString(36).slice(-4)}`;
+  `${prefix}_${Math.random().toString(36).slice(2, 7)}_${Date.now().toString(36).slice(-4)}_${(nextUidSeq++).toString(36)}`;
+export const createId = uid;
+
+let nextCameraNonce = 1;
 
 export const createDefaultFlow = (role: 'request' | 'response' | 'extra'): FlowConfig => {
   if (role === 'request') {
@@ -125,6 +138,9 @@ export const createEmptyScene = (name = 'Scene 01'): WorkspaceScene => ({
   snapToGrid: true,
   showGrid: true,
   showLabels: true,
+  labelDisplayMode: 'all',
+  defaultNodeLabelSize: 12,
+  defaultPathTitleSize: 12,
 });
 
 const createDefaultProject = (name = 'Untitled Architecture'): WorkspaceProject => {
@@ -201,40 +217,554 @@ const createDefaultProject = (name = 'Untitled Architecture'): WorkspaceProject 
   };
 };
 
-function loadInitialProjects(): { projects: WorkspaceProject[]; activeProjectId: string } {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed.projects) && parsed.projects.length > 0) {
-        const projects: WorkspaceProject[] = parsed.projects.map((p: WorkspaceProject) => {
-          const hasAuthTpl = p.scenes.some((s) => s.name === 'Auth Flow Template');
-          if (hasAuthTpl) return p;
-          const active = p.scenes.find((s) => s.id === p.activeSceneId) ?? p.scenes[0];
-          const tplScene = buildAuthFlowTemplateScene('Auth Flow Template');
-          if (active && active.nodes.length === 0 && active.connections.length === 0) {
-            return {
-              ...p,
-              scenes: [tplScene, ...p.scenes],
-              activeSceneId: tplScene.id,
-            };
-          }
-          return {
-            ...p,
-            scenes: [...p.scenes, tplScene],
-          };
-        });
-        return {
-          projects,
-          activeProjectId: parsed.activeProjectId || projects[0].id,
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+const safeVec3 = (v: unknown, fallback: Vec3): Vec3 => {
+  if (
+    Array.isArray(v) &&
+    v.length === 3 &&
+    typeof v[0] === 'number' &&
+    Number.isFinite(v[0]) &&
+    typeof v[1] === 'number' &&
+    Number.isFinite(v[1]) &&
+    typeof v[2] === 'number' &&
+    Number.isFinite(v[2])
+  ) {
+    return [v[0], v[1], v[2]];
+  }
+  return [...fallback];
+};
+
+const safeStr = (v: unknown, fallback: string): string =>
+  typeof v === 'string' && v.trim().length > 0 ? v : fallback;
+
+const safeNum = (v: unknown, fallback: number, min?: number, max?: number): number => {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
+  let out = v;
+  if (min !== undefined) out = Math.max(min, out);
+  if (max !== undefined) out = Math.min(max, out);
+  return out;
+};
+
+const normalizeFlow = (
+  raw: unknown,
+  role: 'request' | 'response' | 'extra',
+  fallbackId?: string
+): FlowConfig => {
+  const def = createDefaultFlow(role);
+  if (!isPlainObject(raw)) {
+    return fallbackId ? { ...def, id: fallbackId } : def;
+  }
+  const meta = Array.isArray(raw.metadata)
+    ? raw.metadata
+        .filter((m): m is Record<string, unknown> => isPlainObject(m))
+        .map((m) => ({
+          id: safeStr(m.id, uid('m')),
+          key: typeof m.key === 'string' ? m.key : '',
+          value: typeof m.value === 'string' ? m.value : '',
+        }))
+    : def.metadata;
+
+  return {
+    ...def,
+    id: safeStr(raw.id, fallbackId ?? def.id),
+    role,
+    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : def.enabled,
+    name: typeof raw.name === 'string' ? raw.name : def.name,
+    flowType: typeof raw.flowType === 'string' ? raw.flowType : def.flowType,
+    httpMethod:
+      typeof raw.httpMethod === 'string'
+        ? (raw.httpMethod as FlowConfig['httpMethod'])
+        : def.httpMethod,
+    statusLabel: typeof raw.statusLabel === 'string' ? raw.statusLabel : def.statusLabel,
+    flowColor: safeStr(raw.flowColor, def.flowColor),
+    packetColor: safeStr(raw.packetColor, def.packetColor),
+    pathColor: safeStr(raw.pathColor, def.pathColor),
+    speed: safeNum(raw.speed, def.speed, 0.1, 20),
+    packetSize: safeNum(raw.packetSize, def.packetSize, 0.02, 1),
+    glowIntensity: safeNum(raw.glowIntensity, def.glowIntensity, 0, 10),
+    trailLength: safeNum(raw.trailLength, def.trailLength, 0, 2),
+    packetCount: Math.round(safeNum(raw.packetCount, def.packetCount, 1, 20)),
+    payloadLabel: typeof raw.payloadLabel === 'string' ? raw.payloadLabel : def.payloadLabel,
+    metadata: meta,
+    animationPreset:
+      typeof raw.animationPreset === 'string'
+        ? (raw.animationPreset as FlowConfig['animationPreset'])
+        : def.animationPreset,
+    duration: safeNum(raw.duration, def.duration, 0.2, 120),
+    direction: raw.direction === 'reverse' ? 'reverse' : 'forward',
+    loop: typeof raw.loop === 'boolean' ? raw.loop : def.loop,
+    delay: safeNum(raw.delay, def.delay, 0, 120),
+    easing:
+      typeof raw.easing === 'string' ? (raw.easing as FlowConfig['easing']) : def.easing,
+    opacity: safeNum(raw.opacity, def.opacity, 0.05, 1),
+    startEndBehavior:
+      raw.startEndBehavior === 'instant' || raw.startEndBehavior === 'bounce_end'
+        ? raw.startEndBehavior
+        : 'fade',
+    pathHeightOffset: safeNum(raw.pathHeightOffset, def.pathHeightOffset, -10, 10),
+    parallelOffset: safeNum(raw.parallelOffset, def.parallelOffset, -10, 10),
+  };
+};
+
+const normalizeNode = (raw: unknown): SceneNode | null => {
+  if (!isPlainObject(raw)) return null;
+  const typeKey: ComponentType =
+    typeof raw.type === 'string' && raw.type in COMPONENT_SCHEMAS
+      ? (raw.type as ComponentType)
+      : 'empty_object';
+  const schema = COMPONENT_SCHEMAS[typeKey];
+  const defaultCfg = schema.createDefaultConfig();
+  let config: ComponentConfig = defaultCfg;
+  if (isPlainObject(raw.config) && raw.config.kind === defaultCfg.kind) {
+    config = { ...defaultCfg, ...(raw.config as Partial<ComponentConfig>) } as ComponentConfig;
+    if (config.kind === 'server' && !Array.isArray(config.layers)) {
+      config.layers = (defaultCfg as typeof config).layers;
+    }
+    if (config.kind === 'database' && !Array.isArray(config.storageLayers)) {
+      config.storageLayers = (defaultCfg as typeof config).storageLayers;
+    }
+    if (config.kind === 'api_gateway' && !Array.isArray(config.routes)) {
+      config.routes = (defaultCfg as typeof config).routes;
+    }
+    if (config.kind === 'custom' && !Array.isArray(config.customProperties)) {
+      config.customProperties = (defaultCfg as typeof config).customProperties;
+    }
+  }
+
+  const ports =
+    Array.isArray(raw.ports) && raw.ports.length > 0
+      ? raw.ports
+          .filter((p): p is Record<string, unknown> => isPlainObject(p))
+          .map((p, idx) => ({
+            id: safeStr(p.id, `p${idx + 1}`),
+            label: safeStr(p.label, `Port ${idx + 1}`),
+            localOffset: safeVec3(p.localOffset, [0, 0.4, 0]),
+            direction:
+              typeof p.direction === 'string'
+                ? (p.direction as SceneNode['ports'][number]['direction'])
+                : 'custom',
+          }))
+      : structuredClone(schema.defaultPorts);
+
+  const scaleRaw = safeVec3(raw.scale, [1, 1, 1]);
+  const scale: Vec3 = [
+    Math.max(0.05, scaleRaw[0]),
+    Math.max(0.05, scaleRaw[1]),
+    Math.max(0.05, scaleRaw[2]),
+  ];
+
+  return {
+    id: safeStr(raw.id, uid('node')),
+    type: typeKey,
+    category: schema.category,
+    name: safeStr(raw.name, schema.label),
+    position: safeVec3(raw.position, [0, 0, 0]),
+    rotation: safeVec3(raw.rotation, [0, 0, 0]),
+    scale,
+    ports: ports.length > 0 ? ports : structuredClone(schema.defaultPorts),
+    config,
+    groupId: typeof raw.groupId === 'string' ? raw.groupId : null,
+    locked: Boolean(raw.locked),
+    visible: raw.visible === false ? false : true,
+    opacity: safeNum(raw.opacity, 1, 0.1, 1),
+    ...(typeof raw.materialOverride === 'string'
+      ? { materialOverride: raw.materialOverride as SceneNode['materialOverride'] }
+      : {}),
+    ...(typeof raw.renderOrder === 'number' && Number.isFinite(raw.renderOrder)
+      ? { renderOrder: raw.renderOrder }
+      : {}),
+    ...(isPlainObject(raw.textStyle)
+      ? { textStyle: { ...DEFAULT_TEXT_STYLE, ...(raw.textStyle as Partial<TextStyle>) } }
+      : {}),
+    ...(Array.isArray(raw.labelOffset) ? { labelOffset: safeVec3(raw.labelOffset, [0, 0, 0]) } : {}),
+    ...(typeof raw.labelManuallyPositioned === 'boolean'
+      ? { labelManuallyPositioned: raw.labelManuallyPositioned }
+      : {}),
+  };
+};
+
+const normalizeConnection = (
+  raw: unknown,
+  validNodeIds: Set<string>
+): WorkspaceConnection | null => {
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.sourceId !== 'string' || typeof raw.targetId !== 'string') return null;
+  if (!validNodeIds.has(raw.sourceId) || !validNodeIds.has(raw.targetId)) return null;
+
+  const controlPoints: Vec3[] = Array.isArray(raw.controlPoints)
+    ? raw.controlPoints.map((cp) => safeVec3(cp, [0, 0, 0]))
+    : [];
+
+  let titleSettings: WorkspaceConnection['titleSettings'];
+  if (isPlainObject(raw.titleSettings)) {
+    const ts = raw.titleSettings;
+    titleSettings = {
+      visible: typeof ts.visible === 'boolean' ? ts.visible : true,
+      text: typeof ts.text === 'string' ? ts.text : '',
+      position: safeNum(ts.position, 0.5, 0.08, 0.92),
+      ...(isPlainObject(ts.style)
+        ? { style: { ...DEFAULT_TEXT_STYLE, ...(ts.style as Partial<TextStyle>) } }
+        : {}),
+      ...(Array.isArray(ts.offset) ? { offset: safeVec3(ts.offset, [0, 0, 0]) } : {}),
+      ...(typeof ts.manuallyPositioned === 'boolean'
+        ? { manuallyPositioned: ts.manuallyPositioned }
+        : {}),
+      ...(typeof ts.size === 'number' && Number.isFinite(ts.size) ? { size: ts.size } : {}),
+      ...(typeof ts.color === 'string' ? { color: ts.color } : {}),
+      ...(typeof ts.bgOpacity === 'number' && Number.isFinite(ts.bgOpacity)
+        ? { bgOpacity: ts.bgOpacity }
+        : {}),
+    };
+  }
+
+  return {
+    id: safeStr(raw.id, uid('conn')),
+    label: typeof raw.label === 'string' ? raw.label : 'Connection',
+    sourceId: raw.sourceId,
+    sourcePortId: safeStr(raw.sourcePortId, 'east'),
+    targetId: raw.targetId,
+    targetPortId: safeStr(raw.targetPortId, 'west'),
+    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : true,
+    connectionType:
+      typeof raw.connectionType === 'string'
+        ? (raw.connectionType as WorkspaceConnection['connectionType'])
+        : 'http',
+    pathGeometry:
+      raw.pathGeometry === 'straight' ||
+      raw.pathGeometry === 'curved' ||
+      raw.pathGeometry === 'bezier' ||
+      raw.pathGeometry === 'multi_bend'
+        ? raw.pathGeometry
+        : 'curved',
+    controlPoints,
+    pathHeight: safeNum(raw.pathHeight, 0.9, -5, 10),
+    thickness: safeNum(raw.thickness, 0.032, 0.005, 0.5),
+    bidirectional: typeof raw.bidirectional === 'boolean' ? raw.bidirectional : true,
+    directionIndicator:
+      raw.directionIndicator === 'forward' || raw.directionIndicator === 'reverse'
+        ? raw.directionIndicator
+        : 'bidirectional',
+    parallelOffset: safeNum(raw.parallelOffset, 0, -10, 10),
+    ...(titleSettings ? { titleSettings } : {}),
+    request: normalizeFlow(raw.request, 'request'),
+    response: normalizeFlow(raw.response, 'response'),
+    extraAnimations: Array.isArray(raw.extraAnimations)
+      ? raw.extraAnimations.map((ex) => normalizeFlow(ex, 'extra'))
+      : [],
+  };
+};
+
+const normalizeScene = (raw: unknown): WorkspaceScene | null => {
+  if (!isPlainObject(raw)) return null;
+  const rawNodes = Array.isArray(raw.nodes) ? raw.nodes : [];
+  const nodes = rawNodes.map(normalizeNode).filter((n): n is SceneNode => n !== null);
+  const validNodeIds = new Set(nodes.map((n) => n.id));
+
+  const rawConns = Array.isArray(raw.connections) ? raw.connections : [];
+  const connections = rawConns
+    .map((c) => normalizeConnection(c, validNodeIds))
+    .filter((c): c is WorkspaceConnection => c !== null);
+
+  const rawGroups = Array.isArray(raw.groups) ? raw.groups : [];
+  const groups: SceneGroup[] = rawGroups
+    .filter((g): g is Record<string, unknown> => isPlainObject(g))
+    .map((g) => ({
+      id: safeStr(g.id, uid('grp')),
+      name: safeStr(g.name, 'Group'),
+      color: safeStr(g.color, '#8b5cf6'),
+      nodeIds: Array.isArray(g.nodeIds)
+        ? g.nodeIds.filter((id): id is string => typeof id === 'string' && validNodeIds.has(id))
+        : [],
+      ...(typeof g.parentGroupId === 'string' ? { parentGroupId: g.parentGroupId } : {}),
+      collapsed: Boolean(g.collapsed),
+      visible: g.visible === false ? false : true,
+      locked: Boolean(g.locked),
+      ...(isPlainObject(g.textStyle)
+        ? { textStyle: { ...DEFAULT_TEXT_STYLE, ...(g.textStyle as Partial<TextStyle>) } }
+        : {}),
+    }))
+    .filter((g) => g.nodeIds.length > 0);
+
+  const validGroupIds = new Set(groups.map((g) => g.id));
+  const sanitizedNodes = nodes.map((n) =>
+    n.groupId && !validGroupIds.has(n.groupId) ? { ...n, groupId: null } : n
+  );
+
+  const layerOrder = Array.isArray(raw.layerOrder)
+    ? raw.layerOrder.filter(
+        (id): id is string =>
+          typeof id === 'string' && (validNodeIds.has(id) || validGroupIds.has(id))
+      )
+    : undefined;
+
+  let saved3DLayout: Scene3DSnapshot | undefined;
+  if (isPlainObject(raw.saved3DLayout)) {
+    const snapNodes: Scene3DSnapshot['nodes'] = {};
+    if (isPlainObject(raw.saved3DLayout.nodes)) {
+      for (const [id, entry] of Object.entries(raw.saved3DLayout.nodes)) {
+        if (!validNodeIds.has(id) || !isPlainObject(entry)) continue;
+        snapNodes[id] = {
+          position: safeVec3(entry.position, [0, 0, 0]),
+          rotation: safeVec3(entry.rotation, [0, 0, 0]),
+          scale: safeVec3(entry.scale, [1, 1, 1]),
         };
       }
     }
-  } catch {
-    // Fallback to clean workspace with Auth Flow template
+    const validConnIds = new Set(connections.map((c) => c.id));
+    const snapConns: Scene3DSnapshot['connections'] = {};
+    if (isPlainObject(raw.saved3DLayout.connections)) {
+      for (const [id, entry] of Object.entries(raw.saved3DLayout.connections)) {
+        if (!validConnIds.has(id) || !isPlainObject(entry)) continue;
+        snapConns[id] = {
+          pathGeometry: typeof entry.pathGeometry === 'string' ? (entry.pathGeometry as PathGeometryType) : 'curved',
+          pathHeight: safeNum(entry.pathHeight, 0.5, 0, 6),
+          controlPoints: Array.isArray(entry.controlPoints)
+            ? entry.controlPoints.map((cp) => safeVec3(cp, [0, 0, 0]))
+            : [],
+        };
+      }
+    }
+    saved3DLayout = { nodes: snapNodes, connections: snapConns };
   }
-  const initial = createDefaultProject();
-  return { projects: [initial], activeProjectId: initial.id };
+
+  return {
+    id: safeStr(raw.id, uid('scene')),
+    name: safeStr(raw.name, 'Scene'),
+    dimension: raw.dimension === '2d' ? '2d' : '3d',
+    ...(saved3DLayout ? { saved3DLayout } : {}),
+    nodes: sanitizedNodes,
+    connections,
+    groups,
+    ...(layerOrder ? { layerOrder } : {}),
+    gridSize: safeNum(raw.gridSize, 1, 0.25, 10),
+    snapToGrid: typeof raw.snapToGrid === 'boolean' ? raw.snapToGrid : true,
+    showGrid: typeof raw.showGrid === 'boolean' ? raw.showGrid : true,
+    showLabels: typeof raw.showLabels === 'boolean' ? raw.showLabels : true,
+    labelDisplayMode:
+      raw.labelDisplayMode === 'all' ||
+      raw.labelDisplayMode === 'nodes' ||
+      raw.labelDisplayMode === 'selected' ||
+      raw.labelDisplayMode === 'none'
+        ? raw.labelDisplayMode
+        : undefined,
+    defaultNodeLabelSize: safeNum(raw.defaultNodeLabelSize, 12, 10, 32),
+    defaultPathTitleSize: safeNum(raw.defaultPathTitleSize, 12, 10, 32),
+  };
+};
+
+const normalizeProject = (raw: unknown, assignFreshId = false): WorkspaceProject | null => {
+  if (!isPlainObject(raw) || !Array.isArray(raw.scenes) || raw.scenes.length === 0) {
+    return null;
+  }
+  const scenes = raw.scenes.map(normalizeScene).filter((s): s is WorkspaceScene => s !== null);
+  if (scenes.length === 0) return null;
+
+  const rawTemplates = Array.isArray(raw.componentTemplates) ? raw.componentTemplates : [];
+  const componentTemplates: ComponentTemplate[] = rawTemplates
+    .filter((t): t is Record<string, unknown> => isPlainObject(t))
+    .map((t) => {
+      const typeKey: ComponentType =
+        typeof t.type === 'string' && t.type in COMPONENT_SCHEMAS
+          ? (t.type as ComponentType)
+          : 'empty_object';
+      const schema = COMPONENT_SCHEMAS[typeKey];
+      const defaultCfg = schema.createDefaultConfig();
+      const cfg =
+        isPlainObject(t.config) && t.config.kind === defaultCfg.kind
+          ? ({ ...defaultCfg, ...(t.config as Partial<ComponentConfig>) } as ComponentConfig)
+          : defaultCfg;
+      return {
+        id: safeStr(t.id, uid('tpl')),
+        name: safeStr(t.name, schema.label),
+        type: typeKey,
+        category: schema.category,
+        config: cfg,
+        ports:
+          Array.isArray(t.ports) && t.ports.length > 0
+            ? (t.ports as ComponentTemplate['ports'])
+            : structuredClone(schema.defaultPorts),
+        scale: safeVec3(t.scale, [1, 1, 1]),
+        createdAt: typeof t.createdAt === 'string' ? t.createdAt : new Date().toISOString(),
+      };
+    });
+
+  const rawPresets = Array.isArray(raw.connectionPresets) ? raw.connectionPresets : [];
+  const connectionPresets: ConnectionPreset[] = rawPresets
+    .filter((cp): cp is Record<string, unknown> => isPlainObject(cp))
+    .map((cp) => {
+      const { id: _rq, ...reqRest } = normalizeFlow(cp.request, 'request');
+      const { id: _rs, ...resRest } = normalizeFlow(cp.response, 'response');
+      return {
+        id: safeStr(cp.id, uid('cpreset')),
+        name: safeStr(cp.name, 'Preset'),
+        connectionType:
+          typeof cp.connectionType === 'string'
+            ? (cp.connectionType as ConnectionPreset['connectionType'])
+            : 'http',
+        pathGeometry:
+          cp.pathGeometry === 'straight' ||
+          cp.pathGeometry === 'curved' ||
+          cp.pathGeometry === 'bezier' ||
+          cp.pathGeometry === 'multi_bend'
+            ? cp.pathGeometry
+            : 'curved',
+        pathHeight: safeNum(cp.pathHeight, 0.9, -5, 10),
+        thickness: safeNum(cp.thickness, 0.032, 0.005, 0.5),
+        bidirectional: typeof cp.bidirectional === 'boolean' ? cp.bidirectional : true,
+        request: reqRest,
+        response: resRest,
+      };
+    });
+
+  const activeSceneId =
+    typeof raw.activeSceneId === 'string' && scenes.some((s) => s.id === raw.activeSceneId)
+      ? raw.activeSceneId
+      : scenes[0].id;
+
+  return {
+    id: assignFreshId ? uid('proj') : safeStr(raw.id, uid('proj')),
+    name: safeStr(raw.name, 'Untitled Architecture'),
+    activeSceneId,
+    scenes,
+    componentTemplates,
+    connectionPresets,
+    updatedAt: safeNum(raw.updatedAt, Date.now()),
+  };
+};
+
+const backupCorruptedStorage = (raw: string) => {
+  try {
+    if (typeof localStorage !== 'undefined' && raw) {
+      localStorage.setItem(CORRUPTED_BACKUP_KEY, raw);
+    }
+  } catch {
+    // Ignore backup quota failure
+  }
+};
+
+export function recoverProjectsFromRaw(raw: string | null): {
+  projects: WorkspaceProject[];
+  activeProjectId: string;
+  corruptedBackupRaw: string | null;
+  recoveryNotice: string | null;
+} {
+  if (!raw) {
+    const initial = createDefaultProject();
+    return {
+      projects: [initial],
+      activeProjectId: initial.id,
+      corruptedBackupRaw: null,
+      recoveryNotice: null,
+    };
+  }
+
+  try {
+    const parsed = JSON.parse(raw);
+    if (!isPlainObject(parsed) || !Array.isArray(parsed.projects) || parsed.projects.length === 0) {
+      backupCorruptedStorage(raw);
+      const initial = createDefaultProject();
+      return {
+        projects: [initial],
+        activeProjectId: initial.id,
+        corruptedBackupRaw: raw,
+        recoveryNotice:
+          'Saved workspace data in browser storage was invalid and backed up safely. No data was erased.',
+      };
+    }
+
+    let hadUnrecoverableEntry = false;
+    const recovered: WorkspaceProject[] = [];
+    for (const rawProj of parsed.projects) {
+      const normalized = normalizeProject(rawProj, false);
+      if (!normalized) {
+        hadUnrecoverableEntry = true;
+        continue;
+      }
+      const hasAuthTpl = normalized.scenes.some((s) => s.name === 'Auth Flow Template');
+      if (hasAuthTpl) {
+        recovered.push(normalized);
+      } else {
+        const active =
+          normalized.scenes.find((s) => s.id === normalized.activeSceneId) ?? normalized.scenes[0];
+        const tplScene = buildAuthFlowTemplateScene('Auth Flow Template');
+        if (active && active.nodes.length === 0 && active.connections.length === 0) {
+          recovered.push({
+            ...normalized,
+            scenes: [tplScene, ...normalized.scenes],
+            activeSceneId: tplScene.id,
+          });
+        } else {
+          recovered.push({
+            ...normalized,
+            scenes: [...normalized.scenes, tplScene],
+          });
+        }
+      }
+    }
+
+    if (recovered.length === 0) {
+      backupCorruptedStorage(raw);
+      const initial = createDefaultProject();
+      return {
+        projects: [initial],
+        activeProjectId: initial.id,
+        corruptedBackupRaw: raw,
+        recoveryNotice:
+          'Saved workspace data could not be recovered cleanly; raw backup has been preserved.',
+      };
+    }
+
+    if (hadUnrecoverableEntry) {
+      backupCorruptedStorage(raw);
+    }
+
+    const activeProjectId =
+      typeof parsed.activeProjectId === 'string' &&
+      recovered.some((p) => p.id === parsed.activeProjectId)
+        ? parsed.activeProjectId
+        : recovered[0].id;
+
+    return {
+      projects: recovered,
+      activeProjectId,
+      corruptedBackupRaw: hadUnrecoverableEntry ? raw : null,
+      recoveryNotice: hadUnrecoverableEntry
+        ? 'Some corrupted workspace entries were skipped while recovering your projects. Raw backup is preserved.'
+        : null,
+    };
+  } catch {
+    backupCorruptedStorage(raw);
+    const initial = createDefaultProject();
+    return {
+      projects: [initial],
+      activeProjectId: initial.id,
+      corruptedBackupRaw: raw,
+      recoveryNotice:
+        'Saved workspace JSON in browser storage was corrupted and safely backed up. You can export the raw backup from the recovery banner.',
+    };
+  }
+}
+
+function loadInitialProjects(): {
+  projects: WorkspaceProject[];
+  activeProjectId: string;
+  corruptedBackupRaw: string | null;
+  recoveryNotice: string | null;
+} {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    return recoverProjectsFromRaw(raw);
+  } catch {
+    const initial = createDefaultProject();
+    return {
+      projects: [initial],
+      activeProjectId: initial.id,
+      corruptedBackupRaw: null,
+      recoveryNotice: null,
+    };
+  }
 }
 
 function loadInitialTheme(): 'dark' | 'paper' {
@@ -252,6 +782,10 @@ interface HistorySnapshot {
   connections: WorkspaceConnection[];
   groups: SceneGroup[];
   layerOrder?: string[];
+  showLabels?: boolean;
+  labelDisplayMode?: LabelDisplayMode;
+  defaultNodeLabelSize?: number;
+  defaultPathTitleSize?: number;
 }
 
 export interface ContextMenuState {
@@ -266,6 +800,14 @@ export interface CameraCommand {
   nonce: number;
 }
 
+export interface RenamingTarget {
+  kind: 'node' | 'path' | 'group' | 'project' | 'scene' | 'track';
+  id: string;
+  source?: 'viewport' | 'layers' | 'toolbar' | 'timeline';
+  flowRole?: 'request' | 'response' | 'extra';
+  flowId?: string;
+}
+
 export interface WorkspaceStoreState {
   theme: 'dark' | 'paper';
   projects: WorkspaceProject[];
@@ -275,8 +817,10 @@ export interface WorkspaceStoreState {
   selectedConnectionId: string | null;
   hoveredNodeId: string | null;
   hoveredGroupId: string | null;
+  hoveredConnectionId: string | null;
   lastSelectedLayerId: string | null;
-  renamingTarget: { kind: 'node' | 'group'; id: string } | null;
+  renamingTarget: RenamingTarget | null;
+  isEditingText: boolean;
   transformMode: TransformMode;
   previousTransformMode: TransformMode | null;
   isSpaceHandActive: boolean;
@@ -294,6 +838,8 @@ export interface WorkspaceStoreState {
   timelineDuration: number;
   speedMultiplier: number;
   loopPlayback: boolean;
+  isPresenting: boolean;
+  presentAutoOrbit: boolean;
 
   // Undo/Redo history for active scene
   past: HistorySnapshot[];
@@ -302,6 +848,13 @@ export interface WorkspaceStoreState {
 
   // Clipboard
   clipboard: { nodes: SceneNode[]; groups: SceneGroup[] } | null;
+
+  // Recovery & Persistence Diagnostics
+  corruptedBackupRaw: string | null;
+  recoveryNotice: string | null;
+  storageWarning: string | null;
+  dismissRecoveryNotice: () => void;
+  clearStorageWarning: () => void;
 
   // UI Helpers
   searchOpen: boolean;
@@ -312,9 +865,11 @@ export interface WorkspaceStoreState {
   setLeftSidebarTab: (tab: 'components' | 'layers') => void;
   focusLayerSearch: () => void;
   setContextMenu: (menu: ContextMenuState | null) => void;
-  setRenamingTarget: (target: { kind: 'node' | 'group'; id: string } | null) => void;
+  setRenamingTarget: (target: RenamingTarget | null) => void;
+  setIsEditingText: (editing: boolean) => void;
   setHoveredNode: (nodeId: string | null) => void;
   setHoveredGroup: (groupId: string | null) => void;
+  setHoveredConnection: (connectionId: string | null) => void;
   setTheme: (theme: 'dark' | 'paper') => void;
   toggleTheme: () => void;
 
@@ -339,11 +894,47 @@ export interface WorkspaceStoreState {
 
   // Scene Settings
   updateSceneSettings: (
-    patch: Partial<Pick<WorkspaceScene, 'gridSize' | 'snapToGrid' | 'showGrid' | 'showLabels'>>
+    patch: Partial<
+      Pick<
+        WorkspaceScene,
+        | 'gridSize'
+        | 'snapToGrid'
+        | 'showGrid'
+        | 'showLabels'
+        | 'labelDisplayMode'
+        | 'defaultNodeLabelSize'
+        | 'defaultPathTitleSize'
+      >
+    >,
+    recordHistory?: boolean
   ) => void;
+  applyTextSizeToAllNodes: (size: number) => void;
+  applyTitleSizeToAllPaths: (size: number) => void;
+  updateNodeLabelPlacement: (
+    nodeId: string,
+    offset: Vec3 | undefined,
+    manuallyPositioned: boolean,
+    recordHistory?: boolean
+  ) => void;
+  resetNodeLabelPosition: (nodeId: string) => void;
+  resetPathLabelPosition: (connectionId: string) => void;
+  autoArrangeLabels: (camera?: THREE.Camera, viewportW?: number, viewportH?: number) => void;
 
   // Node CRUD & Transforms
-  addNode: (type: ComponentType, position?: Vec3, customTemplate?: ComponentTemplate) => SceneNode;
+  addNode: (
+    type: ComponentType,
+    position?: Vec3,
+    customTemplate?: ComponentTemplate,
+    options?: { exactPosition?: boolean }
+  ) => SceneNode;
+  placeTextNode: (
+    position: Vec3,
+    options?: { initialText?: string; bypassSnap?: boolean; startEditing?: boolean }
+  ) => SceneNode;
+  place2DTextNode: (
+    position: Vec3,
+    options?: { initialText?: string; bypassSnap?: boolean; startEditing?: boolean }
+  ) => SceneNode;
   updateNode: (nodeId: string, patch: Partial<SceneNode>, recordHistory?: boolean) => void;
   updateNodesBatch: (
     updates: Array<{ id: string; patch: Partial<SceneNode> }>,
@@ -356,6 +947,9 @@ export interface WorkspaceStoreState {
   ) => void;
   renameNode: (nodeId: string, name: string) => void;
   renameGroup: (groupId: string, name: string) => void;
+  renamePathTitle: (connectionId: string, text: string) => void;
+  updateNodeTextStyle: (nodeId: string, patch: Partial<TextStyle>, recordHistory?: boolean) => void;
+  updateGroupTextStyle: (groupId: string, patch: Partial<TextStyle>, recordHistory?: boolean) => void;
   toggleNodeLock: (nodeId: string) => void;
   setNodesLocked: (nodeIds: string[], locked: boolean) => void;
   toggleNodeVisibility: (nodeId: string) => void;
@@ -378,7 +972,7 @@ export interface WorkspaceStoreState {
   deleteSelection: () => void;
   selectNode: (
     nodeId: string,
-    options?: boolean | { additive?: boolean; deep?: boolean }
+    options?: boolean | { additive?: boolean; deep?: boolean; toggleUngrouped?: boolean }
   ) => void;
   selectGroup: (groupId: string, additive?: boolean) => void;
   setSelectedNodes: (nodeIds: string[], groupIds?: string[], lastLayerId?: string | null) => void;
@@ -388,13 +982,17 @@ export interface WorkspaceStoreState {
   groupSelection: () => void;
   ungroupSelection: () => void;
 
-  // Modes & Camera
+  // Modes, Camera & 2D/3D Conversion
   setTransformMode: (mode: TransformMode) => void;
+  convertSceneTo2D: () => void;
+  convertSceneTo3D: () => void;
+  toggleSceneDimension: () => void;
   activateSpaceHand: () => void;
   releaseSpaceHand: () => void;
   setCameraMode: (mode: CameraMode) => void;
   setCameraPreset: (preset: CameraPreset) => void;
   triggerCameraCommand: (type: CameraCommand['type']) => void;
+  clearCameraCommand: () => void;
 
   // Connections
   startConnecting: (nodeId: string, portId: string) => void;
@@ -432,6 +1030,9 @@ export interface WorkspaceStoreState {
   setSpeedMultiplier: (speed: number) => void;
   setTimelineDuration: (duration: number) => void;
   setLoopPlayback: (loop: boolean) => void;
+  enterPresentMode: () => void;
+  exitPresentMode: () => void;
+  setPresentAutoOrbit: (enabled: boolean) => void;
 
   // History
   pushHistorySnapshot: () => void;
@@ -439,12 +1040,67 @@ export interface WorkspaceStoreState {
   redo: () => void;
 }
 
-const persistProjects = (projects: WorkspaceProject[], activeProjectId: string) => {
+const persistProjects = (
+  projects: WorkspaceProject[],
+  activeProjectId: string
+): { ok: boolean; error?: string } => {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ projects, activeProjectId }));
-  } catch {
-    // Ignore storage quota errors
+    return { ok: true };
+  } catch (e) {
+    return {
+      ok: false,
+      error: e instanceof Error ? e.message : 'Browser storage save failed (quota exceeded).',
+    };
   }
+};
+
+const TRANSIENT_RESET = {
+  selectedNodeIds: [] as string[],
+  selectedGroupIds: [] as string[],
+  selectedConnectionId: null as string | null,
+  hoveredNodeId: null as string | null,
+  hoveredGroupId: null as string | null,
+  hoveredConnectionId: null as string | null,
+  lastSelectedLayerId: null as string | null,
+  connectingFrom: null as { nodeId: string; portId: string } | null,
+  renamingTarget: null as RenamingTarget | null,
+  isEditingText: false,
+};
+
+const cloneSceneWithFreshIds = (target: WorkspaceScene): WorkspaceScene => {
+  const cloned = structuredClone(target);
+  const nodeIdMap = new Map<string, string>();
+  const groupIdMap = new Map<string, string>();
+
+  cloned.nodes.forEach((n) => nodeIdMap.set(n.id, uid('node')));
+  cloned.groups.forEach((g) => groupIdMap.set(g.id, uid('grp')));
+
+  return {
+    ...cloned,
+    id: uid('scene'),
+    name: `${target.name} Copy`,
+    nodes: cloned.nodes.map((n) => ({
+      ...n,
+      id: nodeIdMap.get(n.id)!,
+      groupId: n.groupId ? groupIdMap.get(n.groupId) ?? null : null,
+    })),
+    groups: cloned.groups.map((g) => ({
+      ...g,
+      id: groupIdMap.get(g.id)!,
+      nodeIds: g.nodeIds.map((nid) => nodeIdMap.get(nid)!).filter(Boolean),
+    })),
+    connections: cloned.connections.map((c) => ({
+      ...c,
+      id: uid('conn'),
+      sourceId: nodeIdMap.get(c.sourceId) ?? c.sourceId,
+      targetId: nodeIdMap.get(c.targetId) ?? c.targetId,
+      request: { ...c.request, id: uid('flow') },
+      response: { ...c.response, id: uid('res') },
+      extraAnimations: c.extraAnimations.map((ex) => ({ ...ex, id: uid('flow') })),
+    })),
+    layerOrder: cloned.layerOrder?.map((id) => groupIdMap.get(id) ?? nodeIdMap.get(id) ?? id),
+  };
 };
 
 const initialData = loadInitialProjects();
@@ -470,6 +1126,10 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
             connections: structuredClone(currentScene.connections),
             groups: structuredClone(currentScene.groups),
             layerOrder: currentScene.layerOrder ? [...currentScene.layerOrder] : undefined,
+            showLabels: currentScene.showLabels,
+            labelDisplayMode: currentScene.labelDisplayMode,
+            defaultNodeLabelSize: currentScene.defaultNodeLabelSize,
+            defaultPathTitleSize: currentScene.defaultPathTitleSize,
           },
         ]
       : state.past;
@@ -481,13 +1141,14 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
       scenes: proj.scenes.map((s) => (s.id === currentScene.id ? updatedScene : s)),
     };
     const nextProjects = state.projects.map((p) => (p.id === proj.id ? updatedProject : p));
-    persistProjects(nextProjects, state.activeProjectId);
+    const saveRes = persistProjects(nextProjects, state.activeProjectId);
 
     set({
       projects: nextProjects,
       past,
       future: recordHistory ? [] : state.future,
       lastSavedAt: Date.now(),
+      storageWarning: saveRes.ok ? null : saveRes.error ?? 'Failed to save to browser storage.',
     });
   };
 
@@ -495,13 +1156,18 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
     theme: initialTheme,
     projects: initialData.projects,
     activeProjectId: initialData.activeProjectId,
+    corruptedBackupRaw: initialData.corruptedBackupRaw,
+    recoveryNotice: initialData.recoveryNotice,
+    storageWarning: null,
     selectedNodeIds: [],
     selectedGroupIds: [],
     selectedConnectionId: null,
     hoveredNodeId: null,
     hoveredGroupId: null,
+    hoveredConnectionId: null,
     lastSelectedLayerId: null,
     renamingTarget: null,
+    isEditingText: false,
     transformMode: 'select',
     previousTransformMode: null,
     isSpaceHandActive: false,
@@ -515,6 +1181,8 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
     timelineDuration: 6,
     speedMultiplier: 1,
     loopPlayback: true,
+    isPresenting: false,
+    presentAutoOrbit: false,
     past: [],
     future: [],
     lastSavedAt: Date.now(),
@@ -524,14 +1192,38 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
     layerSearchNonce: 0,
     contextMenu: null,
 
+    dismissRecoveryNotice: () => set({ recoveryNotice: null }),
+    clearStorageWarning: () => set({ storageWarning: null }),
     setSearchOpen: (open) => set({ searchOpen: open }),
     setLeftSidebarTab: (tab) => set({ leftSidebarTab: tab }),
     focusLayerSearch: () =>
       set((s) => ({ leftSidebarTab: 'layers', layerSearchNonce: s.layerSearchNonce + 1 })),
     setContextMenu: (menu) => set({ contextMenu: menu }),
     setRenamingTarget: (target) => set({ renamingTarget: target }),
+    setIsEditingText: (editing) => set({ isEditingText: editing }),
     setHoveredNode: (nodeId) => set({ hoveredNodeId: nodeId }),
     setHoveredGroup: (groupId) => set({ hoveredGroupId: groupId }),
+    setHoveredConnection: (connectionId) => set({ hoveredConnectionId: connectionId }),
+    enterPresentMode: () => {
+      const st = get();
+      const shouldRestart =
+        st.playbackState === 'stopped' ||
+        (!st.loopPlayback && st.currentTime >= st.timelineDuration - 1e-4);
+      set({
+        isPresenting: true,
+        connectingFrom: null,
+        renamingTarget: null,
+        contextMenu: null,
+        hoveredNodeId: null,
+        hoveredGroupId: null,
+        hoveredConnectionId: null,
+        isEditingText: false,
+        playbackState: 'playing',
+        ...(shouldRestart ? { currentTime: 0 } : {}),
+      });
+    },
+    exitPresentMode: () => set({ isPresenting: false }),
+    setPresentAutoOrbit: (enabled) => set({ presentAutoOrbit: enabled }),
 
     setTheme: (theme) => {
       if (typeof document !== 'undefined') {
@@ -563,15 +1255,15 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
     createProject: (name) => {
       const proj = createDefaultProject(name?.trim() || `Project ${get().projects.length + 1}`);
       const nextProjects = [...get().projects, proj];
-      persistProjects(nextProjects, proj.id);
+      const saveRes = persistProjects(nextProjects, proj.id);
       set({
         projects: nextProjects,
         activeProjectId: proj.id,
-        selectedNodeIds: [],
-        selectedConnectionId: null,
+        ...TRANSIENT_RESET,
         past: [],
         future: [],
         lastSavedAt: Date.now(),
+        storageWarning: saveRes.ok ? null : saveRes.error ?? 'Failed to save to browser storage.',
       });
     },
 
@@ -580,20 +1272,24 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
       const nextProjects = state.projects.map((p) =>
         p.id === state.activeProjectId ? { ...p, name, updatedAt: Date.now() } : p
       );
-      persistProjects(nextProjects, state.activeProjectId);
-      set({ projects: nextProjects, lastSavedAt: Date.now() });
+      const saveRes = persistProjects(nextProjects, state.activeProjectId);
+      set({
+        projects: nextProjects,
+        lastSavedAt: Date.now(),
+        storageWarning: saveRes.ok ? null : saveRes.error ?? 'Failed to save to browser storage.',
+      });
     },
 
     switchProject: (projectId) => {
       const exists = get().projects.some((p) => p.id === projectId);
       if (!exists) return;
-      persistProjects(get().projects, projectId);
+      const saveRes = persistProjects(get().projects, projectId);
       set({
         activeProjectId: projectId,
-        selectedNodeIds: [],
-        selectedConnectionId: null,
+        ...TRANSIENT_RESET,
         past: [],
         future: [],
+        storageWarning: saveRes.ok ? null : saveRes.error ?? 'Failed to save to browser storage.',
       });
     },
 
@@ -603,14 +1299,14 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
       const nextProjects = state.projects.filter((p) => p.id !== projectId);
       const nextActive =
         state.activeProjectId === projectId ? nextProjects[0].id : state.activeProjectId;
-      persistProjects(nextProjects, nextActive);
+      const saveRes = persistProjects(nextProjects, nextActive);
       set({
         projects: nextProjects,
         activeProjectId: nextActive,
-        selectedNodeIds: [],
-        selectedConnectionId: null,
+        ...TRANSIENT_RESET,
         past: [],
         future: [],
+        storageWarning: saveRes.ok ? null : saveRes.error ?? 'Failed to save to browser storage.',
       });
     },
 
@@ -623,14 +1319,14 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
           ? { ...p, scenes: [...p.scenes, scene], activeSceneId: scene.id, updatedAt: Date.now() }
           : p
       );
-      persistProjects(nextProjects, state.activeProjectId);
+      const saveRes = persistProjects(nextProjects, state.activeProjectId);
       set({
         projects: nextProjects,
-        selectedNodeIds: [],
-        selectedConnectionId: null,
+        ...TRANSIENT_RESET,
         past: [],
         future: [],
         lastSavedAt: Date.now(),
+        storageWarning: saveRes.ok ? null : saveRes.error ?? 'Failed to save to browser storage.',
       });
     },
 
@@ -639,24 +1335,20 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
       const proj = state.getActiveProject();
       const target = proj.scenes.find((s) => s.id === (sceneId ?? proj.activeSceneId));
       if (!target) return;
-      const cloned: WorkspaceScene = {
-        ...structuredClone(target),
-        id: uid('scene'),
-        name: `${target.name} Copy`,
-      };
+      const cloned = cloneSceneWithFreshIds(target);
       const nextProjects = state.projects.map((p) =>
         p.id === proj.id
           ? { ...p, scenes: [...p.scenes, cloned], activeSceneId: cloned.id, updatedAt: Date.now() }
           : p
       );
-      persistProjects(nextProjects, state.activeProjectId);
+      const saveRes = persistProjects(nextProjects, state.activeProjectId);
       set({
         projects: nextProjects,
-        selectedNodeIds: [],
-        selectedConnectionId: null,
+        ...TRANSIENT_RESET,
         past: [],
         future: [],
         lastSavedAt: Date.now(),
+        storageWarning: saveRes.ok ? null : saveRes.error ?? 'Failed to save to browser storage.',
       });
     },
 
@@ -672,8 +1364,12 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
             }
           : p
       );
-      persistProjects(nextProjects, state.activeProjectId);
-      set({ projects: nextProjects, lastSavedAt: Date.now() });
+      const saveRes = persistProjects(nextProjects, state.activeProjectId);
+      set({
+        projects: nextProjects,
+        lastSavedAt: Date.now(),
+        storageWarning: saveRes.ok ? null : saveRes.error ?? 'Failed to save to browser storage.',
+      });
     },
 
     switchScene: (sceneId) => {
@@ -683,13 +1379,13 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
       const nextProjects = state.projects.map((p) =>
         p.id === proj.id ? { ...p, activeSceneId: sceneId } : p
       );
-      persistProjects(nextProjects, state.activeProjectId);
+      const saveRes = persistProjects(nextProjects, state.activeProjectId);
       set({
         projects: nextProjects,
-        selectedNodeIds: [],
-        selectedConnectionId: null,
+        ...TRANSIENT_RESET,
         past: [],
         future: [],
+        storageWarning: saveRes.ok ? null : saveRes.error ?? 'Failed to save to browser storage.',
       });
     },
 
@@ -702,13 +1398,13 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
       const nextProjects = state.projects.map((p) =>
         p.id === proj.id ? { ...p, scenes: remaining, activeSceneId: nextActive } : p
       );
-      persistProjects(nextProjects, state.activeProjectId);
+      const saveRes = persistProjects(nextProjects, state.activeProjectId);
       set({
         projects: nextProjects,
-        selectedNodeIds: [],
-        selectedConnectionId: null,
+        ...TRANSIENT_RESET,
         past: [],
         future: [],
+        storageWarning: saveRes.ok ? null : saveRes.error ?? 'Failed to save to browser storage.',
       });
     },
 
@@ -718,37 +1414,86 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
     },
 
     importProjectJSON: (json) => {
+      if (typeof json !== 'string' || json.trim().length === 0) {
+        return { ok: false, error: 'The selected file is empty.' };
+      }
       try {
         const parsed = JSON.parse(json);
-        const imported: WorkspaceProject = parsed.project ?? parsed;
-        if (!imported || !Array.isArray(imported.scenes) || imported.scenes.length === 0) {
-          return { ok: false, error: 'Invalid NEXUS workspace JSON file.' };
+        if (!isPlainObject(parsed)) {
+          return { ok: false, error: 'Invalid NEXUS workspace file: root JSON must be an object.' };
         }
-        const safeProject: WorkspaceProject = {
-          ...imported,
-          id: uid('proj'),
-          updatedAt: Date.now(),
-        };
+        const rawProject: unknown = 'project' in parsed ? parsed.project : parsed;
+        if (!isPlainObject(rawProject)) {
+          return { ok: false, error: 'Invalid NEXUS workspace file: missing project object.' };
+        }
+        if (!Array.isArray(rawProject.scenes) || rawProject.scenes.length === 0) {
+          return {
+            ok: false,
+            error: 'Invalid NEXUS workspace file: project must include a non-empty "scenes" array.',
+          };
+        }
+        for (let i = 0; i < rawProject.scenes.length; i++) {
+          const sc = rawProject.scenes[i];
+          if (!isPlainObject(sc)) {
+            return { ok: false, error: `Invalid scene at index ${i}: expected an object.` };
+          }
+          if (sc.nodes !== undefined && !Array.isArray(sc.nodes)) {
+            return { ok: false, error: `Invalid scene "${safeStr(sc.name, String(i))}": "nodes" must be an array.` };
+          }
+          if (sc.connections !== undefined && !Array.isArray(sc.connections)) {
+            return { ok: false, error: `Invalid scene "${safeStr(sc.name, String(i))}": "connections" must be an array.` };
+          }
+          if (sc.groups !== undefined && !Array.isArray(sc.groups)) {
+            return { ok: false, error: `Invalid scene "${safeStr(sc.name, String(i))}": "groups" must be an array.` };
+          }
+        }
+        if (
+          rawProject.componentTemplates !== undefined &&
+          !Array.isArray(rawProject.componentTemplates)
+        ) {
+          return {
+            ok: false,
+            error: 'Invalid NEXUS workspace file: "componentTemplates" must be an array.',
+          };
+        }
+        if (
+          rawProject.connectionPresets !== undefined &&
+          !Array.isArray(rawProject.connectionPresets)
+        ) {
+          return {
+            ok: false,
+            error: 'Invalid NEXUS workspace file: "connectionPresets" must be an array.',
+          };
+        }
+
+        const safeProject = normalizeProject(rawProject, true);
+        if (!safeProject) {
+          return { ok: false, error: 'Invalid NEXUS workspace file: unable to normalize project.' };
+        }
+
         const nextProjects = [...get().projects, safeProject];
-        persistProjects(nextProjects, safeProject.id);
+        const saveRes = persistProjects(nextProjects, safeProject.id);
         set({
           projects: nextProjects,
           activeProjectId: safeProject.id,
-          selectedNodeIds: [],
-          selectedConnectionId: null,
+          ...TRANSIENT_RESET,
           past: [],
           future: [],
           lastSavedAt: Date.now(),
+          storageWarning: saveRes.ok ? null : saveRes.error ?? 'Imported in memory, but browser storage save failed.',
         });
         return { ok: true };
       } catch (e) {
-        return { ok: false, error: e instanceof Error ? e.message : 'Parse error' };
+        return {
+          ok: false,
+          error: e instanceof Error ? `Invalid JSON syntax: ${e.message}` : 'JSON parse error',
+        };
       }
     },
 
     clearActiveScene: () => {
       mutateActiveScene((s) => ({ ...s, nodes: [], connections: [], groups: [], layerOrder: [] }), true);
-      set({ selectedNodeIds: [], selectedGroupIds: [], selectedConnectionId: null, connectingFrom: null });
+      set({ ...TRANSIENT_RESET });
     },
 
     loadAuthFlowTemplate: (inNewScene = false) => {
@@ -766,17 +1511,16 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
               }
             : p
         );
-        persistProjects(nextProjects, state.activeProjectId);
-        set((s) => ({
+        const saveRes = persistProjects(nextProjects, state.activeProjectId);
+        set({
           projects: nextProjects,
-          selectedNodeIds: [],
-          selectedGroupIds: [],
-          selectedConnectionId: null,
+          ...TRANSIENT_RESET,
           past: [],
           future: [],
           lastSavedAt: Date.now(),
-          cameraCommand: { type: 'fit', nonce: (s.cameraCommand?.nonce ?? 0) + 1 },
-        }));
+          storageWarning: saveRes.ok ? null : saveRes.error ?? 'Failed to save to browser storage.',
+          cameraCommand: { type: 'fit', nonce: nextCameraNonce++ },
+        });
         return;
       }
       mutateActiveScene(
@@ -789,19 +1533,190 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         }),
         true
       );
-      set((s) => ({
-        selectedNodeIds: [],
-        selectedGroupIds: [],
-        selectedConnectionId: null,
-        cameraCommand: { type: 'fit', nonce: (s.cameraCommand?.nonce ?? 0) + 1 },
-      }));
+      set({
+        ...TRANSIENT_RESET,
+        cameraCommand: { type: 'fit', nonce: nextCameraNonce++ },
+      });
     },
 
-    updateSceneSettings: (patch) => {
-      mutateActiveScene((s) => ({ ...s, ...patch }), false);
+    updateSceneSettings: (patch, recordHistory = false) => {
+      mutateActiveScene((s) => {
+        const next = { ...s, ...patch };
+        if (patch.labelDisplayMode !== undefined) {
+          next.showLabels = patch.labelDisplayMode !== 'none';
+        } else if (patch.showLabels !== undefined && patch.labelDisplayMode === undefined) {
+          next.labelDisplayMode = patch.showLabels
+            ? s.labelDisplayMode && s.labelDisplayMode !== 'none'
+              ? s.labelDisplayMode
+              : 'all'
+            : 'none';
+        }
+        return next;
+      }, recordHistory);
     },
 
-    addNode: (type, position, customTemplate) => {
+    applyTextSizeToAllNodes: (size) => {
+      const clamped = Math.max(10, Math.min(32, Math.round(size)));
+      mutateActiveScene(
+        (s) => ({
+          ...s,
+          defaultNodeLabelSize: clamped,
+          nodes: s.nodes.map((n) => ({
+            ...n,
+            textStyle: {
+              ...DEFAULT_TEXT_STYLE,
+              ...(n.textStyle ?? {}),
+              size: clamped,
+            },
+          })),
+        }),
+        true
+      );
+    },
+
+    applyTitleSizeToAllPaths: (size) => {
+      const clamped = Math.max(10, Math.min(32, Math.round(size)));
+      mutateActiveScene(
+        (s) => ({
+          ...s,
+          defaultPathTitleSize: clamped,
+          connections: s.connections.map((c) => {
+            const baseStyle: TextStyle = {
+              ...DEFAULT_TEXT_STYLE,
+              ...(c.titleSettings?.style ?? {}),
+              visible: c.titleSettings?.style?.visible ?? c.titleSettings?.visible ?? DEFAULT_TEXT_STYLE.visible,
+              color: c.titleSettings?.style?.color ?? c.titleSettings?.color ?? DEFAULT_TEXT_STYLE.color,
+              bgOpacity:
+                c.titleSettings?.style?.bgOpacity ??
+                c.titleSettings?.bgOpacity ??
+                DEFAULT_TEXT_STYLE.bgOpacity,
+              size: clamped,
+            };
+            return {
+              ...c,
+              titleSettings: {
+                visible: c.titleSettings?.visible ?? true,
+                text: c.titleSettings?.text,
+                position: c.titleSettings?.position ?? 0.5,
+                offset: c.titleSettings?.offset,
+                manuallyPositioned: c.titleSettings?.manuallyPositioned,
+                style: baseStyle,
+                size: clamped,
+                color: baseStyle.color,
+                bgOpacity: baseStyle.bgOpacity,
+              },
+            };
+          }),
+        }),
+        true
+      );
+    },
+
+    updateNodeLabelPlacement: (nodeId, offset, manuallyPositioned, recordHistory = false) => {
+      mutateActiveScene(
+        (s) => ({
+          ...s,
+          nodes: s.nodes.map((n) =>
+            n.id === nodeId && !n.locked
+              ? { ...n, labelOffset: offset, labelManuallyPositioned: manuallyPositioned }
+              : n
+          ),
+        }),
+        recordHistory
+      );
+    },
+
+    resetNodeLabelPosition: (nodeId) => {
+      mutateActiveScene(
+        (s) => ({
+          ...s,
+          nodes: s.nodes.map((n) =>
+            n.id === nodeId && !n.locked
+              ? { ...n, labelOffset: undefined, labelManuallyPositioned: false }
+              : n
+          ),
+        }),
+        true
+      );
+    },
+
+    resetPathLabelPosition: (connectionId) => {
+      mutateActiveScene(
+        (s) => ({
+          ...s,
+          connections: s.connections.map((c) =>
+            c.id === connectionId && c.titleSettings
+              ? {
+                  ...c,
+                  titleSettings: {
+                    ...c.titleSettings,
+                    offset: undefined,
+                    manuallyPositioned: false,
+                  },
+                }
+              : c
+          ),
+        }),
+        true
+      );
+    },
+
+    autoArrangeLabels: (camera, viewportW, viewportH) => {
+      mutateActiveScene((s) => {
+        const vp = !camera ? getActiveViewport() : null;
+        const arranged = computeAutoArrangedScene(
+          s,
+          camera ?? vp?.camera,
+          viewportW ?? vp?.width,
+          viewportH ?? vp?.height
+        );
+        return {
+          ...s,
+          nodes: s.nodes.map((n) => {
+            if (n.labelManuallyPositioned) return n;
+            const nextOff = arranged.nodeOffsets[n.id];
+            if (!nextOff) return n;
+            return {
+              ...n,
+              labelOffset: nextOff,
+              labelManuallyPositioned: false,
+            };
+          }),
+          connections: s.connections.map((c) => {
+            if (c.titleSettings?.manuallyPositioned) return c;
+            const nextOff = arranged.pathOffsets[c.id];
+            if (!nextOff) return c;
+            const defSize = s.defaultPathTitleSize ?? DEFAULT_TEXT_STYLE.size;
+            const baseStyle: TextStyle = {
+              ...DEFAULT_TEXT_STYLE,
+              ...(c.titleSettings?.style ?? {}),
+              size: c.titleSettings?.style?.size ?? c.titleSettings?.size ?? defSize,
+              color: c.titleSettings?.style?.color ?? c.titleSettings?.color ?? DEFAULT_TEXT_STYLE.color,
+              bgOpacity:
+                c.titleSettings?.style?.bgOpacity ??
+                c.titleSettings?.bgOpacity ??
+                DEFAULT_TEXT_STYLE.bgOpacity,
+            };
+            return {
+              ...c,
+              titleSettings: {
+                visible: c.titleSettings?.visible ?? true,
+                text: c.titleSettings?.text,
+                position: c.titleSettings?.position ?? 0.5,
+                offset: nextOff,
+                manuallyPositioned: false,
+                style: baseStyle,
+                size: baseStyle.size,
+                color: baseStyle.color,
+                bgOpacity: baseStyle.bgOpacity,
+              },
+            };
+          }),
+        };
+      }, true);
+    },
+
+    addNode: (type, position, customTemplate, options) => {
       const scene = get().getActiveScene();
       const schema = COMPONENT_SCHEMAS[type];
       const countOfType = scene.nodes.filter((n) => n.type === type).length;
@@ -812,10 +1727,16 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         0,
         (Math.floor(scene.nodes.length / 4) - 0.5) * 2.5,
       ];
-      const snappedPos: Vec3 = scene.snapToGrid
+      const snappedPos: Vec3 = options?.exactPosition
+        ? [
+            Number(defaultPos[0].toFixed(2)),
+            Math.max(0, Number(defaultPos[1].toFixed(2))),
+            Number(defaultPos[2].toFixed(2)),
+          ]
+        : scene.snapToGrid
         ? [
             Math.round(defaultPos[0] / scene.gridSize) * scene.gridSize,
-            Math.max(0, Math.round(defaultPos[1] / scene.gridSize) * scene.gridSize),
+            Math.max(0, Number(defaultPos[1].toFixed(2))),
             Math.round(defaultPos[2] / scene.gridSize) * scene.gridSize,
           ]
         : defaultPos;
@@ -850,6 +1771,9 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         visible: true,
         locked: false,
         opacity: 1,
+        ...(scene.defaultNodeLabelSize && scene.defaultNodeLabelSize !== DEFAULT_TEXT_STYLE.size
+          ? { textStyle: { ...DEFAULT_TEXT_STYLE, size: scene.defaultNodeLabelSize } }
+          : {}),
       };
 
       mutateActiveScene(
@@ -869,11 +1793,102 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
       return newNode;
     },
 
+    placeTextNode: (position, options) => {
+      const placeTypedText = (
+        textType: 'text_object' | 'text_2d',
+        pos: Vec3,
+        opts?: { initialText?: string; bypassSnap?: boolean; startEditing?: boolean }
+      ): SceneNode => {
+        const scene = get().getActiveScene();
+        const snap = scene.snapToGrid && !opts?.bypassSnap;
+        const step = Math.max(0.1, scene.gridSize * 0.5);
+        const px = snap ? Math.round(pos[0] / step) * step : pos[0];
+        const py = scene.dimension === '2d' ? 0 : Math.max(0, pos[1]);
+        const pz = snap ? Math.round(pos[2] / step) * step : pos[2];
+        const created = get().addNode(textType, [px, py, pz], undefined, {
+          exactPosition: true,
+        });
+        if (opts?.initialText && opts.initialText.trim()) {
+          const cleanText = opts.initialText.replace(/\r\n/g, '\n').trim();
+          mutateActiveScene(
+            (s) => ({
+              ...s,
+              nodes: s.nodes.map((n) => {
+                if (n.id !== created.id || n.config.kind !== 'custom') return n;
+                return {
+                  ...n,
+                  name: cleanText,
+                  config: { ...n.config, objectName: cleanText, textContent: cleanText },
+                };
+              }),
+            }),
+            false
+          );
+        }
+        set({
+          transformMode: scene.dimension === '2d' ? 'select' : 'universal',
+          renamingTarget:
+            opts?.startEditing === false
+              ? null
+              : { kind: 'node', id: created.id, source: 'viewport' },
+        });
+        return get().getActiveScene().nodes.find((n) => n.id === created.id) ?? created;
+      };
+      return placeTypedText('text_object', position, options);
+    },
+
+    place2DTextNode: (position, options) => {
+      const scene = get().getActiveScene();
+      const snap = scene.snapToGrid && !options?.bypassSnap;
+      const step = Math.max(0.1, scene.gridSize * 0.5);
+      const px = snap ? Math.round(position[0] / step) * step : position[0];
+      const py = scene.dimension === '2d' ? 0 : Math.max(0, position[1]);
+      const pz = snap ? Math.round(position[2] / step) * step : position[2];
+      const created = get().addNode('text_2d', [px, py, pz], undefined, {
+        exactPosition: true,
+      });
+      if (options?.initialText && options.initialText.trim()) {
+        const cleanText = options.initialText.replace(/\r\n/g, '\n').trim();
+        mutateActiveScene(
+          (s) => ({
+            ...s,
+            nodes: s.nodes.map((n) => {
+              if (n.id !== created.id || n.config.kind !== 'custom') return n;
+              return {
+                ...n,
+                name: cleanText,
+                config: { ...n.config, objectName: cleanText, textContent: cleanText },
+              };
+            }),
+          }),
+          false
+        );
+      }
+      set({
+        transformMode: scene.dimension === '2d' ? 'select' : 'universal',
+        renamingTarget:
+          options?.startEditing === false
+            ? null
+            : { kind: 'node', id: created.id, source: 'viewport' },
+      });
+      return get().getActiveScene().nodes.find((n) => n.id === created.id) ?? created;
+    },
+
     updateNode: (nodeId, patch, recordHistory = false) => {
       mutateActiveScene(
         (s) => ({
           ...s,
-          nodes: s.nodes.map((n) => (n.id === nodeId ? { ...n, ...patch } : n)),
+          nodes: s.nodes.map((n) => {
+            if (n.id !== nodeId) return n;
+            if (n.locked) {
+              const safePatch: Partial<SceneNode> = {};
+              if ('locked' in patch) safePatch.locked = patch.locked;
+              if ('visible' in patch) safePatch.visible = patch.visible;
+              if (Object.keys(safePatch).length === 0) return n;
+              return { ...n, ...safePatch };
+            }
+            return { ...n, ...patch };
+          }),
         }),
         recordHistory
       );
@@ -887,7 +1902,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
           ...s,
           nodes: s.nodes.map((n) => {
             const p = map.get(n.id);
-            return p ? { ...n, ...p } : n;
+            return p && !n.locked ? { ...n, ...p } : n;
           }),
         }),
         recordHistory
@@ -899,7 +1914,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         (s) => ({
           ...s,
           nodes: s.nodes.map((n) => {
-            if (n.id !== nodeId) return n;
+            if (n.id !== nodeId || n.locked) return n;
             const nextConfig = { ...n.config, ...patch } as ComponentConfig;
             let nextName = n.name;
             if ('serverName' in patch && patch.serverName !== undefined) nextName = patch.serverName;
@@ -919,30 +1934,43 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
     },
 
     renameNode: (nodeId, name) => {
-      const trimmed = name.trim();
+      const trimmed = name.replace(/\r\n/g, '\n').trim();
       if (!trimmed) return;
-      mutateActiveScene(
-        (s) => ({
-          ...s,
-          nodes: s.nodes.map((n) => {
-            if (n.id !== nodeId) return n;
-            const cfg = { ...n.config } as ComponentConfig;
-            if ('serverName' in cfg) cfg.serverName = trimmed;
-            else if ('userName' in cfg) cfg.userName = trimmed;
-            else if ('dbName' in cfg) cfg.dbName = trimmed;
-            else if ('gatewayName' in cfg) cfg.gatewayName = trimmed;
-            else if ('deviceName' in cfg) cfg.deviceName = trimmed;
-            else if ('serviceName' in cfg) cfg.serviceName = trimmed;
-            else if ('objectName' in cfg) cfg.objectName = trimmed;
-            return { ...n, name: trimmed, config: cfg };
-          }),
-        }),
-        true
-      );
+      const existing = get().getActiveScene().nodes.find((n) => n.id === nodeId);
+      if (!existing || existing.locked) return;
+      mutateActiveScene((s) => {
+        const nextNodes = s.nodes.map((n) => {
+          if (n.id !== nodeId) return n;
+          const cfg = { ...n.config } as ComponentConfig;
+          if ('serverName' in cfg) cfg.serverName = trimmed;
+          else if ('userName' in cfg) {
+            cfg.userName = trimmed;
+            cfg.label = trimmed;
+          } else if ('dbName' in cfg) cfg.dbName = trimmed;
+          else if ('gatewayName' in cfg) cfg.gatewayName = trimmed;
+          else if ('deviceName' in cfg) cfg.deviceName = trimmed;
+          else if ('serviceName' in cfg) cfg.serviceName = trimmed;
+          else if ('objectName' in cfg) {
+            cfg.objectName = trimmed;
+            if (cfg.geometryType === 'text' || cfg.geometryType === 'text_2d') {
+              cfg.textContent = trimmed;
+            }
+          }
+          return { ...n, name: trimmed, config: cfg };
+        });
+        const nodeMap = new Map(nextNodes.map((n) => [n.id, n]));
+        const nextConnections = s.connections.map((c) => {
+          if (c.sourceId !== nodeId && c.targetId !== nodeId) return c;
+          const srcName = nodeMap.get(c.sourceId)?.name ?? '?';
+          const dstName = nodeMap.get(c.targetId)?.name ?? '?';
+          return { ...c, label: `${srcName} → ${dstName}` };
+        });
+        return { ...s, nodes: nextNodes, connections: nextConnections };
+      }, true);
     },
 
     renameGroup: (groupId, name) => {
-      const trimmed = name.trim();
+      const trimmed = name.replace(/\r\n/g, '\n').trim();
       if (!trimmed) return;
       mutateActiveScene(
         (s) => ({
@@ -950,6 +1978,77 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
           groups: s.groups.map((g) => (g.id === groupId ? { ...g, name: trimmed } : g)),
         }),
         true
+      );
+    },
+
+    renamePathTitle: (connectionId, text) => {
+      const trimmed = text.replace(/\r\n/g, '\n').trim();
+      if (!trimmed) return;
+      mutateActiveScene(
+        (s) => ({
+          ...s,
+          connections: s.connections.map((c) => {
+            if (c.id !== connectionId) return c;
+            const prevStyle = c.titleSettings?.style ?? {
+              ...DEFAULT_TEXT_STYLE,
+              size: c.titleSettings?.size ?? s.defaultPathTitleSize ?? DEFAULT_TEXT_STYLE.size,
+              color: c.titleSettings?.color ?? DEFAULT_TEXT_STYLE.color,
+              bgOpacity: c.titleSettings?.bgOpacity ?? DEFAULT_TEXT_STYLE.bgOpacity,
+            };
+            return {
+              ...c,
+              titleSettings: {
+                visible: true,
+                text: trimmed,
+                position: c.titleSettings?.position ?? 0.5,
+                offset: c.titleSettings?.offset,
+                manuallyPositioned: c.titleSettings?.manuallyPositioned,
+                style: prevStyle,
+                size: prevStyle.size,
+                color: prevStyle.color,
+                bgOpacity: prevStyle.bgOpacity,
+              },
+              request: { ...c.request, payloadLabel: trimmed },
+            };
+          }),
+        }),
+        true
+      );
+    },
+
+    updateNodeTextStyle: (nodeId, patch, recordHistory = true) => {
+      mutateActiveScene(
+        (s) => ({
+          ...s,
+          nodes: s.nodes.map((n) => {
+            if (n.id !== nodeId || n.locked) return n;
+            const nextStyle: TextStyle = {
+              ...DEFAULT_TEXT_STYLE,
+              ...(n.textStyle ?? {}),
+              ...patch,
+            };
+            return { ...n, textStyle: nextStyle };
+          }),
+        }),
+        recordHistory
+      );
+    },
+
+    updateGroupTextStyle: (groupId, patch, recordHistory = true) => {
+      mutateActiveScene(
+        (s) => ({
+          ...s,
+          groups: s.groups.map((g) => {
+            if (g.id !== groupId) return g;
+            const nextStyle: TextStyle = {
+              ...DEFAULT_TEXT_STYLE,
+              ...(g.textStyle ?? {}),
+              ...patch,
+            };
+            return { ...g, textStyle: nextStyle };
+          }),
+        }),
+        recordHistory
       );
     },
 
@@ -1040,6 +2139,10 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
     moveLayerItem: (draggedId, draggedKind, targetId, targetKind, position) => {
       if (draggedId === targetId && draggedKind === targetKind) return;
       mutateActiveScene((s) => {
+        if (draggedKind === 'group' && targetKind === 'node') {
+          const targetNode = s.nodes.find((n) => n.id === targetId);
+          if (targetNode?.groupId === draggedId) return s;
+        }
         // Ensure a normalized root layerOrder list exists
         const existingOrder =
           s.layerOrder && s.layerOrder.length > 0
@@ -1293,7 +2396,14 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         return;
       }
       if (selectedNodeIds.length === 0) return;
-      const toDelete = new Set(selectedNodeIds);
+      const scene = get().getActiveScene();
+      const nodeMap = new Map(scene.nodes.map((n) => [n.id, n]));
+      const deletableIds = selectedNodeIds.filter((id) => {
+        const node = nodeMap.get(id);
+        return node && !node.locked;
+      });
+      if (deletableIds.length === 0) return;
+      const toDelete = new Set(deletableIds);
       mutateActiveScene((s) => {
         const nextGroups = s.groups
           .map((g) => ({ ...g, nodeIds: g.nodeIds.filter((id) => !toDelete.has(id)) }))
@@ -1307,16 +2417,25 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
           ),
           groups: nextGroups,
           layerOrder: (s.layerOrder ?? []).filter(
-            (id) => !toDelete.has(id) && (remainingGroupIds.has(id) || s.nodes.some((n) => n.id === id && !toDelete.has(n.id)))
+            (id) =>
+              !toDelete.has(id) &&
+              (remainingGroupIds.has(id) || s.nodes.some((n) => n.id === id && !toDelete.has(n.id)))
           ),
         };
       }, true);
-      set({ selectedNodeIds: [], selectedGroupIds: [], selectedConnectionId: null });
+      const remainingSelected = selectedNodeIds.filter((id) => !toDelete.has(id));
+      set({
+        selectedNodeIds: remainingSelected,
+        selectedGroupIds: remainingSelected.length === 0 ? [] : get().selectedGroupIds,
+        selectedConnectionId: null,
+      });
     },
 
     selectNode: (nodeId, options = false) => {
       const additive = typeof options === 'boolean' ? options : Boolean(options.additive);
       const deep = typeof options === 'boolean' ? false : Boolean(options.deep);
+      const toggleUngrouped =
+        typeof options === 'boolean' ? true : options.toggleUngrouped !== false;
       const scene = get().getActiveScene();
       const targetNode = scene.nodes.find((n) => n.id === nodeId);
       if (!targetNode) return;
@@ -1328,8 +2447,10 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
       const idsToSelect = group ? group.nodeIds : [nodeId];
 
       set((state) => {
-        // Ctrl+click on an ungrouped node when other nodes exist: support multi-select toggle if additive OR if deep & ungrouped
-        const effectiveAdditive = additive || (deep && !targetNode.groupId && state.selectedNodeIds.length > 0);
+        // Preserve viewport Ctrl+click multi-select toggle for ungrouped nodes when toggleUngrouped is enabled,
+        // while keeping normal LayersPanel clicks single-selection.
+        const effectiveAdditive =
+          additive || (deep && toggleUngrouped && !targetNode.groupId && state.selectedNodeIds.length > 0);
         if (!effectiveAdditive) {
           return {
             selectedNodeIds: idsToSelect,
@@ -1490,6 +2611,111 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         previousTransformMode: null,
       }),
 
+    convertSceneTo2D: () => {
+      const cur = get().getActiveScene();
+      if (cur.dimension === '2d') return;
+      mutateActiveScene((s) => {
+        const snapNodes: Scene3DSnapshot['nodes'] = {};
+        const snapConns: Scene3DSnapshot['connections'] = {};
+        const nextNodes = s.nodes.map((n) => {
+          snapNodes[n.id] = {
+            position: [...n.position] as Vec3,
+            rotation: [...n.rotation] as Vec3,
+            scale: [...n.scale] as Vec3,
+          };
+          return {
+            ...n,
+            position: [n.position[0], 0, n.position[2]] as Vec3,
+            rotation: [0, n.rotation[1], 0] as Vec3,
+            scale: [n.scale[0], 1, n.scale[2]] as Vec3,
+          };
+        });
+        const nextConnections = s.connections.map((c) => {
+          snapConns[c.id] = {
+            pathGeometry: c.pathGeometry,
+            pathHeight: c.pathHeight,
+            controlPoints: structuredClone(c.controlPoints),
+          };
+          return {
+            ...c,
+            pathHeight: 0,
+            controlPoints: c.controlPoints.map(([cx, , cz]) => [cx, 0, cz] as Vec3),
+          };
+        });
+        return {
+          ...s,
+          dimension: '2d' as SceneDimension,
+          saved3DLayout: { nodes: snapNodes, connections: snapConns },
+          nodes: nextNodes,
+          connections: nextConnections,
+        };
+      }, true);
+      if (get().transformMode === 'text') {
+        set({ transformMode: 'text_2d' });
+      }
+    },
+
+    convertSceneTo3D: () => {
+      const cur = get().getActiveScene();
+      if (cur.dimension !== '2d') return;
+      mutateActiveScene((s) => {
+        const snap = s.saved3DLayout;
+        const nextNodes = s.nodes.map((n) => {
+          const prev = snap?.nodes[n.id];
+          if (!prev) {
+            return {
+              ...n,
+              position: [n.position[0], Math.max(0, n.position[1]), n.position[2]] as Vec3,
+            };
+          }
+          return {
+            ...n,
+            position: [n.position[0], prev.position[1], n.position[2]] as Vec3,
+            rotation: [prev.rotation[0], n.rotation[1], prev.rotation[2]] as Vec3,
+            scale: [n.scale[0], prev.scale[1], n.scale[2]] as Vec3,
+          };
+        });
+        const nextConnections = s.connections.map((c) => {
+          const prev = snap?.connections[c.id];
+          if (!prev) {
+            return {
+              ...c,
+              pathHeight: c.pathHeight > 0.05 ? c.pathHeight : 0.55,
+              pathGeometry: c.pathGeometry === 'straight' ? 'curved' : c.pathGeometry,
+            };
+          }
+          return {
+            ...c,
+            pathGeometry: prev.pathGeometry,
+            pathHeight: prev.pathHeight,
+            controlPoints: c.controlPoints.map(([cx, , cz], idx) => [
+              cx,
+              prev.controlPoints[idx]?.[1] ?? 0,
+              cz,
+            ] as Vec3),
+          };
+        });
+        return {
+          ...s,
+          dimension: '3d' as SceneDimension,
+          saved3DLayout: undefined,
+          nodes: nextNodes,
+          connections: nextConnections,
+        };
+      }, true);
+      if (get().transformMode === 'text_2d') {
+        set({ transformMode: 'select' });
+      }
+    },
+
+    toggleSceneDimension: () => {
+      if (get().getActiveScene().dimension === '2d') {
+        get().convertSceneTo3D();
+      } else {
+        get().convertSceneTo2D();
+      }
+    },
+
     activateSpaceHand: () =>
       set((s) => {
         if (s.isSpaceHandActive) return s;
@@ -1510,15 +2736,17 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         };
       }),
 
-    setCameraMode: (mode) => set((s) => ({ cameraMode: mode, cameraTrigger: s.cameraTrigger + 1 })),
+    setCameraMode: (mode) => set({ cameraMode: mode }),
 
     setCameraPreset: (preset) =>
       set((s) => ({ cameraPreset: preset, cameraTrigger: s.cameraTrigger + 1 })),
 
     triggerCameraCommand: (type) =>
-      set((s) => ({
-        cameraCommand: { type, nonce: (s.cameraCommand?.nonce ?? 0) + 1 },
-      })),
+      set({
+        cameraCommand: { type, nonce: nextCameraNonce++ },
+      }),
+
+    clearCameraCommand: () => set({ cameraCommand: null }),
 
     startConnecting: (nodeId, portId) => {
       set({
@@ -1539,7 +2767,10 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
       const scene = get().getActiveScene();
       const src = scene.nodes.find((n) => n.id === connectingFrom.nodeId);
       const dst = scene.nodes.find((n) => n.id === targetNodeId);
-      if (!src || !dst) return null;
+      if (!src || !dst) {
+        set({ connectingFrom: null });
+        return null;
+      }
 
       // Offset parallel lanes automatically if a connection already exists between same nodes
       const existingBetween = scene.connections.filter(
@@ -1548,6 +2779,9 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
           (c.sourceId === dst.id && c.targetId === src.id)
       ).length;
 
+      const reqFlow = createDefaultFlow('request');
+      const titleSize = scene.defaultPathTitleSize ?? DEFAULT_TEXT_STYLE.size;
+      const defaultPathStyle: TextStyle = { ...DEFAULT_TEXT_STYLE, size: titleSize };
       const conn: WorkspaceConnection = {
         id: uid('conn'),
         label: `${src.name} → ${dst.name}`,
@@ -1564,7 +2798,16 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         bidirectional: true,
         directionIndicator: 'bidirectional',
         parallelOffset: existingBetween * 0.35,
-        request: createDefaultFlow('request'),
+        titleSettings: {
+          visible: true,
+          text: reqFlow.payloadLabel,
+          position: 0.5,
+          style: defaultPathStyle,
+          size: titleSize,
+          color: defaultPathStyle.color,
+          bgOpacity: defaultPathStyle.bgOpacity,
+        },
+        request: reqFlow,
         response: createDefaultFlow('response'),
         extraAnimations: [],
       };
@@ -1590,23 +2833,39 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
     },
 
     updateConnectionFlow: (connectionId, role, flowId, patch, recordHistory = true) => {
+      let maxRequiredDuration = get().timelineDuration;
       mutateActiveScene(
         (s) => ({
           ...s,
           connections: s.connections.map((c) => {
             if (c.id !== connectionId) return c;
-            if (role === 'request') return { ...c, request: { ...c.request, ...patch } };
-            if (role === 'response') return { ...c, response: { ...c.response, ...patch } };
+            const applyFlowPatch = (f: FlowConfig): FlowConfig => {
+              const updated = { ...f, ...patch };
+              const effDur = Math.max(0.4, updated.duration / Math.max(0.15, updated.speed * 0.5));
+              const endAt = Math.max(0, updated.delay) + effDur;
+              if (
+                ('duration' in patch || 'delay' in patch || 'speed' in patch) &&
+                endAt > maxRequiredDuration
+              ) {
+                maxRequiredDuration = Math.min(120, Math.ceil(endAt));
+              }
+              return updated;
+            };
+            if (role === 'request') return { ...c, request: applyFlowPatch(c.request) };
+            if (role === 'response') return { ...c, response: applyFlowPatch(c.response) };
             return {
               ...c,
               extraAnimations: c.extraAnimations.map((f) =>
-                f.id === flowId ? { ...f, ...patch } : f
+                f.id === flowId ? applyFlowPatch(f) : f
               ),
             };
           }),
         }),
         recordHistory
       );
+      if (maxRequiredDuration > get().timelineDuration) {
+        set({ timelineDuration: maxRequiredDuration });
+      }
     },
 
     addExtraAnimation: (connectionId) => {
@@ -1699,8 +2958,12 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
           ? { ...p, componentTemplates: [...p.componentTemplates, tpl], updatedAt: Date.now() }
           : p
       );
-      persistProjects(nextProjects, state.activeProjectId);
-      set({ projects: nextProjects, lastSavedAt: Date.now() });
+      const saveRes = persistProjects(nextProjects, state.activeProjectId);
+      set({
+        projects: nextProjects,
+        lastSavedAt: Date.now(),
+        storageWarning: saveRes.ok ? null : saveRes.error ?? 'Failed to save to browser storage.',
+      });
     },
 
     deleteTemplate: (templateId) => {
@@ -1715,8 +2978,12 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
             }
           : p
       );
-      persistProjects(nextProjects, state.activeProjectId);
-      set({ projects: nextProjects, lastSavedAt: Date.now() });
+      const saveRes = persistProjects(nextProjects, state.activeProjectId);
+      set({
+        projects: nextProjects,
+        lastSavedAt: Date.now(),
+        storageWarning: saveRes.ok ? null : saveRes.error ?? 'Failed to save to browser storage.',
+      });
     },
 
     saveConnectionAsPreset: (connectionId, presetName) => {
@@ -1743,11 +3010,20 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
           ? { ...p, connectionPresets: [...p.connectionPresets, preset], updatedAt: Date.now() }
           : p
       );
-      persistProjects(nextProjects, state.activeProjectId);
-      set({ projects: nextProjects, lastSavedAt: Date.now() });
+      const saveRes = persistProjects(nextProjects, state.activeProjectId);
+      set({
+        projects: nextProjects,
+        lastSavedAt: Date.now(),
+        storageWarning: saveRes.ok ? null : saveRes.error ?? 'Failed to save to browser storage.',
+      });
     },
 
-    play: () => set({ playbackState: 'playing' }),
+    play: () =>
+      set((s) => ({
+        playbackState: 'playing',
+        currentTime:
+          !s.loopPlayback && s.currentTime >= s.timelineDuration - 1e-4 ? 0 : s.currentTime,
+      })),
     pause: () => set({ playbackState: 'paused' }),
     stop: () => set({ playbackState: 'stopped', currentTime: 0 }),
     resetTimeline: () => set({ currentTime: 0 }),
@@ -1756,18 +3032,27 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
     advanceTime: (delta) =>
       set((s) => {
         if (s.playbackState !== 'playing') return s;
-        let next = s.currentTime + delta * s.speedMultiplier;
-        if (next >= s.timelineDuration) {
+        const dur = Math.max(1, s.timelineDuration);
+        const clampedDelta = Math.min(Math.max(0, delta), 0.1);
+        let next = s.currentTime + clampedDelta * s.speedMultiplier;
+        if (next >= dur) {
           if (s.loopPlayback) {
-            next = next % s.timelineDuration;
+            next = next % dur;
           } else {
-            return { currentTime: s.timelineDuration, playbackState: 'paused' };
+            return { currentTime: dur, playbackState: 'paused' };
           }
         }
         return { currentTime: next };
       }),
     setSpeedMultiplier: (speed) => set({ speedMultiplier: speed }),
-    setTimelineDuration: (duration) => set({ timelineDuration: Math.max(1, duration) }),
+    setTimelineDuration: (duration) =>
+      set((s) => {
+        const nextDur = Math.max(1, Math.min(300, Number.isFinite(duration) ? duration : 6));
+        return {
+          timelineDuration: nextDur,
+          currentTime: Math.min(s.currentTime, nextDur),
+        };
+      }),
     setLoopPlayback: (loop) => set({ loopPlayback: loop }),
 
     pushHistorySnapshot: () => {
@@ -1778,6 +3063,10 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         connections: structuredClone(scene.connections),
         groups: structuredClone(scene.groups),
         layerOrder: scene.layerOrder ? [...scene.layerOrder] : undefined,
+        showLabels: scene.showLabels,
+        labelDisplayMode: scene.labelDisplayMode,
+        defaultNodeLabelSize: scene.defaultNodeLabelSize,
+        defaultPathTitleSize: scene.defaultPathTitleSize,
       };
       set({ past: [...state.past.slice(-39), snap], future: [] });
     },
@@ -1792,6 +3081,10 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         connections: structuredClone(currentScene.connections),
         groups: structuredClone(currentScene.groups),
         layerOrder: currentScene.layerOrder ? [...currentScene.layerOrder] : undefined,
+        showLabels: currentScene.showLabels,
+        labelDisplayMode: currentScene.labelDisplayMode,
+        defaultNodeLabelSize: currentScene.defaultNodeLabelSize,
+        defaultPathTitleSize: currentScene.defaultPathTitleSize,
       };
       const proj = state.getActiveProject();
       const updatedScene: WorkspaceScene = {
@@ -1800,6 +3093,16 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         connections: previous.connections,
         groups: previous.groups,
         layerOrder: previous.layerOrder,
+        ...(previous.showLabels !== undefined ? { showLabels: previous.showLabels } : {}),
+        ...(previous.labelDisplayMode !== undefined
+          ? { labelDisplayMode: previous.labelDisplayMode }
+          : {}),
+        ...(previous.defaultNodeLabelSize !== undefined
+          ? { defaultNodeLabelSize: previous.defaultNodeLabelSize }
+          : {}),
+        ...(previous.defaultPathTitleSize !== undefined
+          ? { defaultPathTitleSize: previous.defaultPathTitleSize }
+          : {}),
       };
       const nextProjects = state.projects.map((p) =>
         p.id === proj.id
@@ -1810,14 +3113,13 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
             }
           : p
       );
-      persistProjects(nextProjects, state.activeProjectId);
+      const saveRes = persistProjects(nextProjects, state.activeProjectId);
       set({
         projects: nextProjects,
         past: state.past.slice(0, -1),
         future: [currentSnap, ...state.future],
-        selectedNodeIds: [],
-        selectedGroupIds: [],
-        selectedConnectionId: null,
+        ...TRANSIENT_RESET,
+        storageWarning: saveRes.ok ? null : saveRes.error ?? 'Failed to save to browser storage.',
       });
     },
 
@@ -1831,6 +3133,10 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         connections: structuredClone(currentScene.connections),
         groups: structuredClone(currentScene.groups),
         layerOrder: currentScene.layerOrder ? [...currentScene.layerOrder] : undefined,
+        showLabels: currentScene.showLabels,
+        labelDisplayMode: currentScene.labelDisplayMode,
+        defaultNodeLabelSize: currentScene.defaultNodeLabelSize,
+        defaultPathTitleSize: currentScene.defaultPathTitleSize,
       };
       const proj = state.getActiveProject();
       const updatedScene: WorkspaceScene = {
@@ -1839,6 +3145,16 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         connections: nextSnap.connections,
         groups: nextSnap.groups,
         layerOrder: nextSnap.layerOrder,
+        ...(nextSnap.showLabels !== undefined ? { showLabels: nextSnap.showLabels } : {}),
+        ...(nextSnap.labelDisplayMode !== undefined
+          ? { labelDisplayMode: nextSnap.labelDisplayMode }
+          : {}),
+        ...(nextSnap.defaultNodeLabelSize !== undefined
+          ? { defaultNodeLabelSize: nextSnap.defaultNodeLabelSize }
+          : {}),
+        ...(nextSnap.defaultPathTitleSize !== undefined
+          ? { defaultPathTitleSize: nextSnap.defaultPathTitleSize }
+          : {}),
       };
       const nextProjects = state.projects.map((p) =>
         p.id === proj.id
@@ -1849,14 +3165,13 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
             }
           : p
       );
-      persistProjects(nextProjects, state.activeProjectId);
+      const saveRes = persistProjects(nextProjects, state.activeProjectId);
       set({
         projects: nextProjects,
         past: [...state.past, currentSnap],
         future: state.future.slice(1),
-        selectedNodeIds: [],
-        selectedGroupIds: [],
-        selectedConnectionId: null,
+        ...TRANSIENT_RESET,
+        storageWarning: saveRes.ok ? null : saveRes.error ?? 'Failed to save to browser storage.',
       });
     },
   };

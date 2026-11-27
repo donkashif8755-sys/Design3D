@@ -1,20 +1,23 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Copy,
   Eye,
   EyeOff,
   Focus,
   Group,
-  Keyboard,
   Lock,
   Sliders,
+  Sparkles,
   Trash2,
   Ungroup,
   Unlock,
 } from 'lucide-react';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { LabelDisplayMode } from '../../types/workspace';
 import { ComponentInspector } from './ComponentInspector';
 import { ConnectionInspector } from './ConnectionInspector';
+import { getEffectiveLabelMode } from '../../engine/labelLayout';
+import { ToggleSwitch } from '../common/ToggleSwitch';
 
 export const RightInspector: React.FC = () => {
   const activeScene = useWorkspaceStore((s) => s.getActiveScene());
@@ -28,6 +31,9 @@ export const RightInspector: React.FC = () => {
   const deleteSelection = useWorkspaceStore((s) => s.deleteSelection);
   const clearActiveScene = useWorkspaceStore((s) => s.clearActiveScene);
   const renameGroup = useWorkspaceStore((s) => s.renameGroup);
+  const applyTextSizeToAllNodes = useWorkspaceStore((s) => s.applyTextSizeToAllNodes);
+  const applyTitleSizeToAllPaths = useWorkspaceStore((s) => s.applyTitleSizeToAllPaths);
+  const autoArrangeLabels = useWorkspaceStore((s) => s.autoArrangeLabels);
   const toggleGroupLocked = useWorkspaceStore((s) => s.toggleGroupLocked);
   const toggleGroupVisible = useWorkspaceStore((s) => s.toggleGroupVisible);
   const triggerCameraCommand = useWorkspaceStore((s) => s.triggerCameraCommand);
@@ -41,13 +47,18 @@ export const RightInspector: React.FC = () => {
       ? activeScene.groups.find((g) => g.id === selectedGroupIds[0])
       : undefined;
 
+  const [groupNameDraft, setGroupNameDraft] = useState(selectedGroup?.name ?? '');
+  useEffect(() => {
+    setGroupNameDraft(selectedGroup?.name ?? '');
+  }, [selectedGroup?.id, selectedGroup?.name]);
+
   const selectedNode =
     selectedNodeIds.length === 1
       ? activeScene.nodes.find((n) => n.id === selectedNodeIds[0])
       : undefined;
 
   return (
-    <div className="flex flex-col h-full overflow-y-auto gap-[10px] lg:gap-[14px]">
+    <div className="flex flex-col h-full min-w-0 overflow-y-auto overflow-x-hidden gap-[10px] lg:gap-[14px]">
       {/* Main Contextual Card */}
       <div
         className="rounded-[10px] pt-[15px] px-[16px] pb-[12px] space-y-3"
@@ -89,8 +100,24 @@ export const RightInspector: React.FC = () => {
           <div className="space-y-2.5">
             <input
               type="text"
-              value={selectedGroup.name}
-              onChange={(e) => renameGroup(selectedGroup.id, e.target.value)}
+              aria-label="Group name"
+              value={groupNameDraft}
+              onChange={(e) => setGroupNameDraft(e.target.value)}
+              onBlur={() => {
+                if (groupNameDraft.trim() && groupNameDraft.trim() !== selectedGroup.name) {
+                  renameGroup(selectedGroup.id, groupNameDraft);
+                } else {
+                  setGroupNameDraft(selectedGroup.name);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.currentTarget.blur();
+                } else if (e.key === 'Escape') {
+                  setGroupNameDraft(selectedGroup.name);
+                  e.currentTarget.blur();
+                }
+              }}
               className="w-full font-bold text-[14px] px-2.5 py-1.5 rounded-[7px]"
               style={{
                 background: 'var(--bg-input)',
@@ -193,13 +220,20 @@ export const RightInspector: React.FC = () => {
           </div>
         ) : (
           <div className="space-y-3">
-            <div>
-              <h2 className="text-[19px] font-extrabold leading-snug mb-1" style={{ color: 'var(--text-primary)' }}>
-                3D Scene & Grid Settings
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-[14px] font-extrabold tracking-tight" style={{ color: 'var(--text-primary)' }}>
+                Scene & Render
               </h2>
-              <p className="text-[13px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-                Select any 3D component, group, or connection path to customize its properties.
-              </p>
+              <span
+                className="px-2 py-0.5 rounded text-[10px] font-bold"
+                style={{
+                  background: 'var(--bg-pill)',
+                  border: '1px solid var(--border-subtle)',
+                  color: 'var(--text-muted)',
+                }}
+              >
+                {activeScene.nodes.length}N · {activeScene.connections.length}P
+              </span>
             </div>
 
             <div
@@ -211,32 +245,151 @@ export const RightInspector: React.FC = () => {
                 ENVIRONMENT CONTROLS
               </div>
 
-              <label className="flex items-center justify-between text-[12px]">
+              <div className="flex items-center justify-between gap-2 text-[12px]">
                 <span style={{ color: 'var(--text-secondary)' }}>Show 3D Grid</span>
-                <input
-                  type="checkbox"
+                <ToggleSwitch
+                  size="sm"
                   checked={activeScene.showGrid}
-                  onChange={(e) => updateSceneSettings({ showGrid: e.target.checked })}
+                  onChange={(checked) => updateSceneSettings({ showGrid: checked })}
+                  ariaLabel="Show 3D Grid"
                 />
-              </label>
+              </div>
 
-              <label className="flex items-center justify-between text-[12px]">
+              <div className="flex items-center justify-between gap-2 text-[12px]">
                 <span style={{ color: 'var(--text-secondary)' }}>Snap-to-Grid (Alt bypass)</span>
-                <input
-                  type="checkbox"
+                <ToggleSwitch
+                  size="sm"
                   checked={activeScene.snapToGrid}
-                  onChange={(e) => updateSceneSettings({ snapToGrid: e.target.checked })}
+                  onChange={(checked) => updateSceneSettings({ snapToGrid: checked })}
+                  ariaLabel="Snap-to-Grid"
                 />
-              </label>
+              </div>
 
               <label className="flex items-center justify-between text-[12px]">
-                <span style={{ color: 'var(--text-secondary)' }}>Show Floating Labels</span>
-                <input
-                  type="checkbox"
-                  checked={activeScene.showLabels}
-                  onChange={(e) => updateSceneSettings({ showLabels: e.target.checked })}
-                />
+                <span style={{ color: 'var(--text-secondary)' }}>Labels View</span>
+                <select
+                  value={getEffectiveLabelMode(activeScene)}
+                  onChange={(e) =>
+                    updateSceneSettings(
+                      { labelDisplayMode: e.target.value as LabelDisplayMode },
+                      true
+                    )
+                  }
+                  className="px-2 py-0.5 rounded text-[11.5px]"
+                  style={{
+                    background: 'var(--bg-input)',
+                    border: '1px solid var(--border-subtle)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  <option value="all">All labels</option>
+                  <option value="nodes">Nodes only</option>
+                  <option value="selected">Selected only</option>
+                  <option value="none">None</option>
+                </select>
               </label>
+
+              <div className="flex items-center justify-between gap-2 text-[12px]">
+                <span className="truncate" style={{ color: 'var(--text-secondary)' }}>Node Default Size</span>
+                <div className="flex items-center gap-1 flex-shrink-0">
+                  <input
+                    type="number"
+                    min={10}
+                    max={32}
+                    aria-label="Node default label size"
+                    value={activeScene.defaultNodeLabelSize ?? 12}
+                    onChange={(e) =>
+                      updateSceneSettings(
+                        {
+                          defaultNodeLabelSize: Math.max(
+                            10,
+                            Math.min(32, parseInt(e.target.value, 10) || 12)
+                          ),
+                        },
+                        true
+                      )
+                    }
+                    className="w-12 px-1.5 py-0.5 rounded text-[11.5px]"
+                    style={{
+                      background: 'var(--bg-input)',
+                      border: '1px solid var(--border-subtle)',
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      applyTextSizeToAllNodes(activeScene.defaultNodeLabelSize ?? 12)
+                    }
+                    aria-label="Apply node default size to all"
+                    className="px-2 py-0.5 rounded text-[10.5px] font-bold"
+                    style={{
+                      background: 'var(--bg-accent-soft)',
+                      color: 'var(--accent-secondary)',
+                    }}
+                  >
+                    Apply all
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 text-[12px]">
+                <span className="truncate" style={{ color: 'var(--text-secondary)' }}>Path Default Size</span>
+                <div className="flex items-center gap-1 flex-shrink-0">
+                  <input
+                    type="number"
+                    min={10}
+                    max={32}
+                    aria-label="Path default label size"
+                    value={activeScene.defaultPathTitleSize ?? 12}
+                    onChange={(e) =>
+                      updateSceneSettings(
+                        {
+                          defaultPathTitleSize: Math.max(
+                            10,
+                            Math.min(32, parseInt(e.target.value, 10) || 12)
+                          ),
+                        },
+                        true
+                      )
+                    }
+                    className="w-12 px-1.5 py-0.5 rounded text-[11.5px]"
+                    style={{
+                      background: 'var(--bg-input)',
+                      border: '1px solid var(--border-subtle)',
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      applyTitleSizeToAllPaths(activeScene.defaultPathTitleSize ?? 12)
+                    }
+                    aria-label="Apply path default size to all"
+                    className="px-2 py-0.5 rounded text-[10.5px] font-bold"
+                    style={{
+                      background: 'var(--bg-accent-soft)',
+                      color: 'var(--accent-secondary)',
+                    }}
+                  >
+                    Apply all
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => autoArrangeLabels()}
+                className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-[7px] text-[11.5px] font-bold"
+                style={{
+                  background: 'var(--bg-accent-soft)',
+                  border: '1px solid var(--border-accent)',
+                  color: 'var(--accent-secondary)',
+                }}
+                title="Automatically spread overlapping labels while keeping manually moved labels in place"
+              >
+                <Sparkles size={12} /> Auto arrange labels
+              </button>
 
               <label className="flex items-center justify-between text-[12px]">
                 <span style={{ color: 'var(--text-secondary)' }}>Grid Cell Size</span>
@@ -268,32 +421,6 @@ export const RightInspector: React.FC = () => {
             )}
           </div>
         )}
-      </div>
-
-      {/* Bottom Shortcuts Card */}
-      <div
-        className="rounded-[10px] p-3 space-y-1.5"
-        style={{
-          background: 'var(--bg-panel)',
-          border: '1px solid var(--border-subtle)',
-        }}
-      >
-        <div className="flex items-center gap-1.5 text-[10.5px] font-bold uppercase tracking-wider mb-1" style={{ color: 'var(--text-muted)' }}>
-          <Keyboard size={12} />
-          SHORTCUTS
-        </div>
-        <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[10.5px]" style={{ color: 'var(--text-secondary)' }}>
-          <div><kbd className="font-bold" style={{ color: 'var(--text-primary)' }}>V / H</kbd> Select / Hand</div>
-          <div><kbd className="font-bold" style={{ color: 'var(--text-primary)' }}>G/R/S/U</kbd> Transform</div>
-          <div><kbd className="font-bold" style={{ color: 'var(--text-primary)' }}>Space+Drag</kbd> Pan</div>
-          <div><kbd className="font-bold" style={{ color: 'var(--text-primary)' }}>C</kbd> Connect</div>
-          <div><kbd className="font-bold" style={{ color: 'var(--text-primary)' }}>Ctrl+Click</kbd> Deep Sel</div>
-          <div><kbd className="font-bold" style={{ color: 'var(--text-primary)' }}>Shift+1/2</kbd> Fit/Focus</div>
-          <div><kbd className="font-bold" style={{ color: 'var(--text-primary)' }}>Ctrl+G/⇧G</kbd> Group</div>
-          <div><kbd className="font-bold" style={{ color: 'var(--text-primary)' }}>Ctrl+C/V/D</kbd> Copy/Dup</div>
-          <div><kbd className="font-bold" style={{ color: 'var(--text-primary)' }}>Ctrl+Z/⇧Z</kbd> Undo/Redo</div>
-          <div><kbd className="font-bold" style={{ color: 'var(--text-primary)' }}>Ctrl+F / ↵</kbd> Find/Rename</div>
-        </div>
       </div>
     </div>
   );

@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
+  Film,
   Pause,
   Play,
   Repeat,
@@ -9,15 +10,145 @@ import {
   Square,
 } from 'lucide-react';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { InlineTextEditor } from '../common/InlineTextEditor';
 
+const TimelineTimeDisplay: React.FC = () => {
+  const currentTime = useWorkspaceStore((s) => s.currentTime);
+  const timelineDuration = useWorkspaceStore((s) => s.timelineDuration);
+  return (
+    <span
+      className="text-[11px] font-semibold tabular-nums whitespace-nowrap"
+      style={{ color: 'var(--text-secondary)' }}
+    >
+      {currentTime.toFixed(1)}s / {timelineDuration.toFixed(0)}s
+    </span>
+  );
+};
+
+const TimelineScrubber: React.FC = () => {
+  const currentTime = useWorkspaceStore((s) => s.currentTime);
+  const timelineDuration = useWorkspaceStore((s) => s.timelineDuration);
+  const setCurrentTime = useWorkspaceStore((s) => s.setCurrentTime);
+  return (
+    <div className="relative flex items-center w-full">
+      <input
+        type="range"
+        min={0}
+        max={timelineDuration}
+        step={0.05}
+        value={currentTime}
+        onChange={(e) => setCurrentTime(parseFloat(e.target.value))}
+        className="w-full h-1.5 cursor-pointer"
+        aria-label="Timeline playhead"
+      />
+    </div>
+  );
+};
+
+const TimelinePlayheadLine: React.FC = () => {
+  const currentTime = useWorkspaceStore((s) => s.currentTime);
+  const timelineDuration = useWorkspaceStore((s) => s.timelineDuration);
+  const pct = Math.max(0, Math.min(100, (currentTime / Math.max(0.1, timelineDuration)) * 100));
+  return (
+    <div
+      className="pointer-events-none absolute top-0 bottom-0 w-[2px] z-20"
+      style={{
+        left: `${pct}%`,
+        background: 'var(--accent-primary)',
+        boxShadow: '0 0 8px var(--accent-primary)',
+      }}
+    />
+  );
+};
+
+interface SequencerTrack {
+  connId: string;
+  connLabel: string;
+  role: 'request' | 'response' | 'extra';
+  flowId: string;
+  prefix: string;
+  flowName: string;
+  color: string;
+  delay: number;
+  duration: number;
+  speed: number;
+}
+
+type ClipDragMode = 'move' | 'trim-start' | 'trim-end';
+
+interface ActiveClipDrag {
+  key: string;
+  flowName: string;
+  mode: ClipDragMode;
+  delay: number;
+  effDur: number;
+}
+
+function computeClipTimingPatch(
+  mode: ClipDragMode,
+  origDelay: number,
+  origEffDur: number,
+  speedFactor: number,
+  deltaSec: number
+): {
+  patch: Partial<{ delay: number; duration: number }>;
+  nextDelay: number;
+  nextEffDur: number;
+} {
+  const origEnd = origDelay + origEffDur;
+  const round1 = (v: number) => Math.round(v * 10) / 10;
+  const toFlowDuration = (targetEff: number) =>
+    Math.max(0.2, Math.round(targetEff * speedFactor * 100) / 100);
+
+  if (mode === 'move') {
+    const nextDelay = Math.max(0, Math.min(120 - origEffDur, round1(origDelay + deltaSec)));
+    return {
+      patch: { delay: nextDelay },
+      nextDelay,
+      nextEffDur: origEffDur,
+    };
+  }
+
+  if (mode === 'trim-end') {
+    const nextEffDur = Math.max(0.4, Math.min(120 - origDelay, round1(origEffDur + deltaSec)));
+    return {
+      patch: { duration: toFlowDuration(nextEffDur) },
+      nextDelay: origDelay,
+      nextEffDur,
+    };
+  }
+
+  // 'trim-start': shift start time and time period while keeping end point fixed
+  const nextDelay = Math.max(0, Math.min(round1(origEnd - 0.4), round1(origDelay + deltaSec)));
+  const nextEffDur = Math.max(0.4, round1(origEnd - nextDelay));
+  return {
+    patch: { delay: nextDelay, duration: toFlowDuration(nextEffDur) },
+    nextDelay,
+    nextEffDur,
+  };
+}
+
+/**
+ * Full-width Video-Editor NLE Timeline Sequencer Dock:
+ * - Resizable dock height & collapsible transport bar
+ * - Calibrated time ruler & isolated 60fps playhead indicator
+ * - Split track headers + clip bars with draggable start/end period trim handles and offset body drag
+ */
 export const AnimationTimeline: React.FC = () => {
   const [collapsed, setCollapsed] = useState(false);
+  const [dockHeight, setDockHeight] = useState(172);
+  const [activeClipDrag, setActiveClipDrag] = useState<ActiveClipDrag | null>(null);
+  const tracksLaneRef = useRef<HTMLDivElement>(null);
 
   const activeScene = useWorkspaceStore((s) => s.getActiveScene());
   const selectedConnectionId = useWorkspaceStore((s) => s.selectedConnectionId);
   const selectConnection = useWorkspaceStore((s) => s.selectConnection);
+  const renamingTarget = useWorkspaceStore((s) => s.renamingTarget);
+  const setRenamingTarget = useWorkspaceStore((s) => s.setRenamingTarget);
+  const updateConnectionFlow = useWorkspaceStore((s) => s.updateConnectionFlow);
+  const pushHistorySnapshot = useWorkspaceStore((s) => s.pushHistorySnapshot);
+
   const playbackState = useWorkspaceStore((s) => s.playbackState);
-  const currentTime = useWorkspaceStore((s) => s.currentTime);
   const timelineDuration = useWorkspaceStore((s) => s.timelineDuration);
   const speedMultiplier = useWorkspaceStore((s) => s.speedMultiplier);
   const loopPlayback = useWorkspaceStore((s) => s.loopPlayback);
@@ -26,68 +157,218 @@ export const AnimationTimeline: React.FC = () => {
   const pause = useWorkspaceStore((s) => s.pause);
   const stop = useWorkspaceStore((s) => s.stop);
   const resetTimeline = useWorkspaceStore((s) => s.resetTimeline);
-  const setCurrentTime = useWorkspaceStore((s) => s.setCurrentTime);
   const setSpeedMultiplier = useWorkspaceStore((s) => s.setSpeedMultiplier);
+  const setTimelineDuration = useWorkspaceStore((s) => s.setTimelineDuration);
   const setLoopPlayback = useWorkspaceStore((s) => s.setLoopPlayback);
 
-  const tracks = activeScene.connections.flatMap((c) => {
-    const list = [];
-    if (c.enabled && c.request.enabled) {
-      list.push({
-        connId: c.id,
-        label: `${c.request.httpMethod ?? 'REQ'} · ${c.request.name}`,
-        color: c.request.packetColor,
-        delay: c.request.delay,
-        duration: c.request.duration,
-      });
-    }
-    if (c.enabled && c.bidirectional && c.response.enabled) {
-      list.push({
-        connId: c.id,
-        label: `${c.response.statusLabel ?? 'RES'} · ${c.response.name}`,
-        color: c.response.packetColor,
-        delay: c.response.delay,
-        duration: c.response.duration,
-      });
-    }
-    c.extraAnimations.forEach((ex) => {
-      if (c.enabled && ex.enabled) {
+  const tracks = useMemo<SequencerTrack[]>(() => {
+    return activeScene.connections.flatMap((c) => {
+      const list: SequencerTrack[] = [];
+      if (c.enabled && c.request.enabled) {
         list.push({
           connId: c.id,
-          label: ex.name,
-          color: ex.packetColor,
-          delay: ex.delay,
-          duration: ex.duration,
+          connLabel: c.label,
+          role: 'request',
+          flowId: c.request.id,
+          prefix: c.request.httpMethod ?? 'REQ',
+          flowName: c.request.name,
+          color: c.request.packetColor,
+          delay: c.request.delay,
+          duration: c.request.duration,
+          speed: c.request.speed,
         });
       }
+      if (c.enabled && c.bidirectional && c.response.enabled) {
+        list.push({
+          connId: c.id,
+          connLabel: c.label,
+          role: 'response',
+          flowId: c.response.id,
+          prefix: c.response.statusLabel ?? 'RES',
+          flowName: c.response.name,
+          color: c.response.packetColor,
+          delay: c.response.delay,
+          duration: c.response.duration,
+          speed: c.response.speed,
+        });
+      }
+      c.extraAnimations.forEach((ex) => {
+        if (c.enabled && ex.enabled) {
+          list.push({
+            connId: c.id,
+            connLabel: c.label,
+            role: 'extra',
+            flowId: ex.id,
+            prefix: 'FX',
+            flowName: ex.name,
+            color: ex.packetColor,
+            delay: ex.delay,
+            duration: ex.duration,
+            speed: ex.speed,
+          });
+        }
+      });
+      return list;
     });
-    return list;
-  });
+  }, [activeScene.connections]);
 
-  const playheadPct = Math.min(100, Math.max(0, (currentTime / timelineDuration) * 100));
+  const rulerTicks = useMemo(() => {
+    const dur = Math.max(1, timelineDuration);
+    const step = dur <= 8 ? 1 : dur <= 20 ? 2 : dur <= 60 ? 5 : 15;
+    const list: number[] = [];
+    for (let t = 0; t <= dur; t += step) {
+      list.push(t);
+    }
+    if (list[list.length - 1] !== dur) list.push(dur);
+    return list;
+  }, [timelineDuration]);
+
+  const startResizeDock = (e: React.PointerEvent) => {
+    if (collapsed) return;
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = dockHeight;
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'row-resize';
+    document.body.style.userSelect = 'none';
+
+    const onMove = (ev: PointerEvent) => {
+      setDockHeight(Math.max(120, Math.min(340, startH + (startY - ev.clientY))));
+    };
+    const onUp = () => {
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  const startClipInteraction = (
+    tr: SequencerTrack,
+    mode: ClipDragMode,
+    e: React.PointerEvent<HTMLDivElement>
+  ) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    selectConnection(tr.connId);
+
+    const laneEl = tracksLaneRef.current;
+    if (!laneEl) return;
+    const laneWidth = Math.max(120, laneEl.clientWidth);
+    const startX = e.clientX;
+    const startTimelineDuration = Math.max(1, timelineDuration);
+    const speedFactor = Math.max(0.15, tr.speed * 0.5);
+    const origDelay = tr.delay;
+    const origEffDur = Math.max(0.4, tr.duration / speedFactor);
+    const clipKey = `${tr.connId}_${tr.role}_${tr.flowId}`;
+    let dragging = false;
+
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = mode === 'move' ? 'grabbing' : 'ew-resize';
+    document.body.style.userSelect = 'none';
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX;
+      if (!dragging && Math.abs(dx) > 3) {
+        dragging = true;
+        pushHistorySnapshot();
+      }
+      if (!dragging) return;
+      const deltaSec = (dx / laneWidth) * startTimelineDuration;
+      const { patch, nextDelay, nextEffDur } = computeClipTimingPatch(
+        mode,
+        origDelay,
+        origEffDur,
+        speedFactor,
+        deltaSec
+      );
+      setActiveClipDrag({
+        key: clipKey,
+        flowName: tr.flowName,
+        mode,
+        delay: nextDelay,
+        effDur: nextEffDur,
+      });
+      updateConnectionFlow(tr.connId, tr.role, tr.flowId, patch, false);
+    };
+
+    const onUp = () => {
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+      setActiveClipDrag(null);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  const handleTrimKeyDown = (
+    tr: SequencerTrack,
+    mode: 'trim-start' | 'trim-end',
+    e: React.KeyboardEvent<HTMLDivElement>
+  ) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    e.stopPropagation();
+    const step = e.shiftKey ? 0.5 : 0.1;
+    const deltaSec = e.key === 'ArrowRight' ? step : -step;
+    const speedFactor = Math.max(0.15, tr.speed * 0.5);
+    const origEffDur = Math.max(0.4, tr.duration / speedFactor);
+    const { patch } = computeClipTimingPatch(mode, tr.delay, origEffDur, speedFactor, deltaSec);
+    updateConnectionFlow(tr.connId, tr.role, tr.flowId, patch, true);
+  };
 
   return (
     <section
-      className="rounded-[9px] px-3 py-2 transition-all"
+      aria-label="Timeline Sequencer"
+      className="relative flex-shrink-0 flex flex-col border-t"
       style={{
-        background: 'var(--bg-card)',
-        border: '1px solid var(--border-subtle)',
+        height: collapsed ? 'auto' : `${dockHeight}px`,
+        background: 'var(--bg-header)',
+        borderColor: 'var(--border-subtle)',
       }}
     >
-      {/* Controls Header Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      {/* Top Vertical Resize Divider */}
+      {!collapsed && (
+        <div
+          onPointerDown={startResizeDock}
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="Resize timeline height"
+          title="Drag to resize timeline dock height"
+          className="absolute left-0 right-0 -top-1 h-2 z-30 cursor-row-resize hover:bg-purple-500/40 transition-colors"
+        />
+      )}
+
+      {/* NLE Transport Bar */}
+      <div
+        className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b flex-shrink-0"
+        style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-sidebar)' }}
+      >
         <div className="flex items-center gap-1.5">
           <span
-            className="text-[10.5px] font-bold uppercase tracking-wider mr-1"
+            className="inline-flex items-center gap-1 text-[10.5px] font-extrabold uppercase tracking-wider mr-1"
             style={{ color: 'var(--text-muted)' }}
           >
+            <Film size={12} style={{ color: 'var(--accent-secondary)' }} />
             TIMELINE
           </span>
 
           {playbackState === 'playing' ? (
             <button
               onClick={pause}
-              className="tactile-btn flex items-center gap-1 px-2.5 py-1 rounded-[7px] text-[11.5px] font-bold"
+              className="tactile-btn flex items-center gap-1 px-2.5 py-0.5 rounded-[7px] text-[11.5px] font-bold"
               style={{ background: 'var(--bg-pill-active)', color: 'var(--text-primary)' }}
               title="Pause (Shift+Space)"
             >
@@ -96,7 +377,7 @@ export const AnimationTimeline: React.FC = () => {
           ) : (
             <button
               onClick={play}
-              className="tactile-btn flex items-center gap-1 px-2.5 py-1 rounded-[7px] text-[11.5px] font-bold"
+              className="tactile-btn flex items-center gap-1 px-2.5 py-0.5 rounded-[7px] text-[11.5px] font-bold"
               style={{ background: 'var(--bg-accent-soft)', color: 'var(--accent-secondary)' }}
               title="Play (Shift+Space)"
             >
@@ -109,6 +390,7 @@ export const AnimationTimeline: React.FC = () => {
             className="p-1.5 rounded-[7px]"
             style={{ background: 'var(--bg-pill)', border: '1px solid var(--border-subtle)' }}
             title="Stop"
+            aria-label="Stop"
           >
             <Square size={11} />
           </button>
@@ -118,6 +400,7 @@ export const AnimationTimeline: React.FC = () => {
             className="p-1.5 rounded-[7px]"
             style={{ background: 'var(--bg-pill)', border: '1px solid var(--border-subtle)' }}
             title="Reset Playhead"
+            aria-label="Reset Playhead"
           >
             <RotateCcw size={11} />
           </button>
@@ -131,13 +414,29 @@ export const AnimationTimeline: React.FC = () => {
               color: loopPlayback ? 'var(--accent-secondary)' : 'var(--text-muted)',
             }}
             title="Loop Playback"
+            aria-label="Loop Playback"
           >
             <Repeat size={11} />
           </button>
+
+          {activeClipDrag && (
+            <span
+              data-testid="clip-timing-readout"
+              className="ml-1.5 px-2 py-0.5 rounded-[6px] text-[10px] font-bold tabular-nums whitespace-nowrap"
+              style={{
+                background: 'var(--bg-accent-soft)',
+                color: 'var(--accent-secondary)',
+                border: '1px solid var(--accent-primary)',
+              }}
+            >
+              {activeClipDrag.flowName}: {activeClipDrag.delay.toFixed(1)}s →{' '}
+              {(activeClipDrag.delay + activeClipDrag.effDur).toFixed(1)}s (dur{' '}
+              {activeClipDrag.effDur.toFixed(1)}s)
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-2">
-          {/* Speed Multiplier */}
           <div className="flex items-center gap-1">
             {[0.5, 1, 2, 4].map((spd) => (
               <button
@@ -157,85 +456,287 @@ export const AnimationTimeline: React.FC = () => {
             ))}
           </div>
 
-          <span className="text-[11px] font-semibold tabular-nums" style={{ color: 'var(--text-secondary)' }}>
-            {currentTime.toFixed(1)}s / {timelineDuration.toFixed(0)}s
-          </span>
+          <TimelineTimeDisplay />
+
+          <label className="flex items-center gap-1 text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+            <span>Dur</span>
+            <input
+              type="number"
+              min={1}
+              max={300}
+              step={1}
+              value={timelineDuration}
+              onChange={(e) => setTimelineDuration(parseInt(e.target.value, 10) || 6)}
+              aria-label="Timeline duration seconds"
+              className="w-11 px-1 py-0.5 rounded text-[10.5px] tabular-nums text-right"
+              style={{
+                background: 'var(--bg-input)',
+                border: '1px solid var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+            />
+            <span>s</span>
+          </label>
 
           <button
             onClick={() => setCollapsed(!collapsed)}
             className="p-1 rounded hover:opacity-80"
             title={collapsed ? 'Expand timeline' : 'Collapse timeline'}
+            aria-label={collapsed ? 'Expand timeline' : 'Collapse timeline'}
           >
             {collapsed ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
           </button>
         </div>
       </div>
 
-      {/* Scrubbing Ruler & Visual Flow Tracks */}
+      {/* Multi-Track Video-Editor Sequencer Body */}
       {!collapsed && (
-        <div className="mt-2 space-y-1.5">
-          {/* Scrubber Slider */}
-          <div className="relative flex items-center">
-            <input
-              type="range"
-              min={0}
-              max={timelineDuration}
-              step={0.05}
-              value={currentTime}
-              onChange={(e) => setCurrentTime(parseFloat(e.target.value))}
-              className="w-full h-1.5 cursor-pointer"
-              aria-label="Timeline playhead"
-            />
+        <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
+          {/* Ruler & Playhead Scrubber Header */}
+          <div
+            className="flex border-b flex-shrink-0"
+            style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-card)' }}
+          >
+            <div
+              className="w-[175px] sm:w-[225px] flex-shrink-0 px-3 py-1 border-r flex items-center justify-between text-[10px] font-bold uppercase tracking-wider"
+              style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+            >
+              <span>Flow Tracks</span>
+              <span>{tracks.length}</span>
+            </div>
+            <div className="flex-1 min-w-0 px-3 py-1 flex flex-col justify-center gap-0.5">
+              <div className="relative h-3 text-[9.5px] tabular-nums select-none" style={{ color: 'var(--text-muted)' }}>
+                {rulerTicks.map((t) => {
+                  const pct = (t / Math.max(1, timelineDuration)) * 100;
+                  return (
+                    <span
+                      key={t}
+                      className="absolute -translate-x-1/2"
+                      style={{ left: `${pct}%` }}
+                    >
+                      {t}s
+                    </span>
+                  );
+                })}
+              </div>
+              <TimelineScrubber />
+            </div>
           </div>
 
+          {/* Tracks Scroll Container */}
           {tracks.length === 0 ? (
-            <div className="text-[11px] py-1" style={{ color: 'var(--text-muted)' }}>
-              No active connection flows yet — connect two 3D nodes to animate request & response tracks here.
+            <div
+              className="flex-1 flex items-center justify-center text-[11px] px-4"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              Connect two 3D nodes (C) to populate animation tracks in the sequencer.
             </div>
           ) : (
-            <div className="relative max-h-20 overflow-y-auto space-y-1 pr-1">
-              {/* Vertical Playhead Line */}
+            <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden flex">
+              {/* Track Names Column */}
               <div
-                className="pointer-events-none absolute top-0 bottom-0 w-[1.5px] z-10"
-                style={{
-                  left: `${playheadPct}%`,
-                  background: 'var(--accent-primary)',
-                }}
-              />
-              {tracks.map((tr, i) => {
-                const startPct = Math.min(95, (tr.delay / timelineDuration) * 100);
-                const widthPct = Math.max(
-                  8,
-                  Math.min(100 - startPct, (tr.duration / timelineDuration) * 100)
-                );
-                const isSel = selectedConnectionId === tr.connId;
-                return (
-                  <button
-                    key={`${tr.connId}_${i}`}
-                    onClick={() => selectConnection(tr.connId)}
-                    className="relative w-full h-5 rounded flex items-center px-1.5 text-left overflow-hidden"
-                    style={{
-                      background: 'var(--bg-input)',
-                      border: `1px solid ${isSel ? 'var(--accent-primary)' : 'var(--border-subtle)'}`,
-                    }}
-                  >
+                className="w-[175px] sm:w-[225px] flex-shrink-0 border-r divide-y"
+                style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-sidebar)' }}
+              >
+                {tracks.map((tr, i) => {
+                  const isSel = selectedConnectionId === tr.connId;
+                  const isEditingTrack =
+                    renamingTarget?.kind === 'track' &&
+                    renamingTarget.id === tr.connId &&
+                    renamingTarget.flowRole === tr.role &&
+                    renamingTarget.flowId === tr.flowId;
+                  return (
                     <div
-                      className="absolute top-0.5 bottom-0.5 rounded opacity-35"
-                      style={{
-                        left: `${startPct}%`,
-                        width: `${widthPct}%`,
-                        background: tr.color,
+                      key={`${tr.connId}_${tr.role}_${tr.flowId}_hdr_${i}`}
+                      onClick={() => selectConnection(tr.connId)}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        setRenamingTarget({
+                          kind: 'track',
+                          id: tr.connId,
+                          source: 'timeline',
+                          flowRole: tr.role,
+                          flowId: tr.flowId,
+                        });
                       }}
-                    />
-                    <span
-                      className="relative z-10 text-[10px] font-semibold truncate"
-                      style={{ color: 'var(--text-primary)' }}
+                      className="h-7 px-2.5 flex items-center gap-1.5 cursor-pointer select-none truncate"
+                      style={{
+                        background: isSel ? 'var(--bg-pill-active)' : 'transparent',
+                        borderColor: 'var(--border-subtle)',
+                      }}
+                      title={`${tr.connLabel} — Click to inspect, double-click to rename`}
                     >
-                      {tr.label}
-                    </span>
-                  </button>
-                );
-              })}
+                      <span
+                        className="w-2 h-2 rounded-full flex-shrink-0"
+                        style={{ background: tr.color }}
+                      />
+                      <span
+                        className="text-[9.5px] font-extrabold px-1 rounded flex-shrink-0"
+                        style={{
+                          background: 'var(--bg-pill)',
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        {tr.prefix}
+                      </span>
+                      <div className="flex-1 min-w-0">
+                        <InlineTextEditor
+                          value={tr.flowName}
+                          editing={isEditingTrack}
+                          allowMultiline={false}
+                          onStartEdit={() =>
+                            setRenamingTarget({
+                              kind: 'track',
+                              id: tr.connId,
+                              source: 'timeline',
+                              flowRole: tr.role,
+                              flowId: tr.flowId,
+                            })
+                          }
+                          onCommit={(nextVal) => {
+                            updateConnectionFlow(tr.connId, tr.role, tr.flowId, { name: nextVal }, true);
+                            setRenamingTarget(null);
+                          }}
+                          onCancel={() => setRenamingTarget(null)}
+                          className="block text-[10.5px] font-semibold truncate"
+                          style={{ color: 'var(--text-primary)' }}
+                          inputClassName="w-full px-1 py-0 rounded text-[10px] font-semibold outline-none"
+                          inputStyle={{
+                            background: 'var(--bg-input)',
+                            border: '1px solid var(--accent-primary)',
+                            color: 'var(--text-primary)',
+                          }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Track Clips Lane */}
+              <div
+                className="flex-1 min-w-0 relative divide-y"
+                style={{ background: 'var(--bg-app)' }}
+              >
+                {/* Exact inner clip-grid bounds for aligned playhead, beat lines, and pointer math */}
+                <div
+                  ref={tracksLaneRef}
+                  className="pointer-events-none absolute inset-y-0 left-3 right-3 z-20"
+                >
+                  {rulerTicks.map((t) => {
+                    if (t === 0 || t === timelineDuration) return null;
+                    const tickPct = (t / Math.max(1, timelineDuration)) * 100;
+                    return (
+                      <div
+                        key={`grid_${t}`}
+                        className="absolute top-0 bottom-0 w-px opacity-25"
+                        style={{ left: `${tickPct}%`, background: 'var(--border-subtle)' }}
+                      />
+                    );
+                  })}
+                  <TimelinePlayheadLine />
+                </div>
+
+                {tracks.map((tr, i) => {
+                  const speedFactor = Math.max(0.15, tr.speed * 0.5);
+                  const effDur = Math.max(0.4, tr.duration / speedFactor);
+                  const safeTotalDur = Math.max(0.1, timelineDuration);
+                  const startPct = Math.min(96, (tr.delay / safeTotalDur) * 100);
+                  const widthPct = Math.max(
+                    4,
+                    Math.min(100 - startPct, (effDur / safeTotalDur) * 100)
+                  );
+                  const clipKey = `${tr.connId}_${tr.role}_${tr.flowId}`;
+                  const isSel = selectedConnectionId === tr.connId;
+                  const isDraggingThis = activeClipDrag?.key === clipKey;
+                  const endSec = tr.delay + effDur;
+                  return (
+                    <div
+                      key={`${clipKey}_lane_${i}`}
+                      onClick={() => selectConnection(tr.connId)}
+                      className="relative h-7 px-3 flex items-center"
+                      style={{ borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="relative w-full h-5">
+                        <div
+                          data-flow-clip={clipKey}
+                          className="group absolute top-0 bottom-0 rounded-[5px] flex items-center select-none overflow-hidden transition-shadow"
+                          style={{
+                            left: `${startPct}%`,
+                            width: `${widthPct}%`,
+                            minWidth: '28px',
+                            background: `linear-gradient(90deg, ${tr.color}44, ${tr.color}28)`,
+                            border: `1.5px solid ${isSel || isDraggingThis ? '#c084fc' : tr.color}`,
+                            boxShadow: isDraggingThis
+                              ? '0 0 0 1px #c084fc, 0 0 10px rgba(192,132,252,0.4)'
+                              : undefined,
+                            color: 'var(--text-primary)',
+                          }}
+                        >
+                          {/* Left Trim Bar (Start Offset + Period) */}
+                          <div
+                            role="slider"
+                            tabIndex={0}
+                            aria-label={`Adjust start time for ${tr.flowName}`}
+                            aria-valuemin={0}
+                            aria-valuemax={Number(Math.max(0, endSec - 0.4).toFixed(1))}
+                            aria-valuenow={Number(tr.delay.toFixed(1))}
+                            data-trim-handle="start"
+                            onPointerDown={(e) => startClipInteraction(tr, 'trim-start', e)}
+                            onKeyDown={(e) => handleTrimKeyDown(tr, 'trim-start', e)}
+                            title={`Drag bar to adjust start (${tr.delay.toFixed(1)}s) · Arrow keys nudge 0.1s`}
+                            className="h-full w-2 flex-shrink-0 flex items-center justify-center cursor-ew-resize bg-black/25 hover:bg-white/25 focus:outline-none focus:bg-white/30 transition-colors"
+                            style={{ borderRight: `1px solid ${tr.color}55` }}
+                          >
+                            <span
+                              className="w-[2px] h-2.5 rounded-full opacity-75 group-hover:opacity-100 pointer-events-none"
+                              style={{ background: isSel ? '#e9d5ff' : tr.color }}
+                            />
+                          </div>
+
+                          {/* Clip Body (Drag Horizontally to Offset Start Time) */}
+                          <div
+                            data-clip-body="true"
+                            onPointerDown={(e) => startClipInteraction(tr, 'move', e)}
+                            title={`${tr.flowName} · ${tr.delay.toFixed(1)}s–${endSec.toFixed(1)}s (dur ${effDur.toFixed(1)}s) — Drag center to move, drag edge bars to adjust time period`}
+                            className="flex-1 min-w-0 h-full px-1 flex items-center justify-between gap-1 cursor-grab active:cursor-grabbing overflow-hidden"
+                          >
+                            <span className="text-[10px] font-bold truncate">
+                              {tr.flowName}
+                            </span>
+                            <span className="text-[9px] font-semibold opacity-80 tabular-nums flex-shrink-0">
+                              {tr.delay > 0
+                                ? `+${tr.delay.toFixed(1)}s · ${effDur.toFixed(1)}s`
+                                : `${effDur.toFixed(1)}s`}
+                            </span>
+                          </div>
+
+                          {/* Right Trim Bar (End / Duration Time Period) */}
+                          <div
+                            role="slider"
+                            tabIndex={0}
+                            aria-label={`Adjust duration for ${tr.flowName}`}
+                            aria-valuemin={0.4}
+                            aria-valuemax={120}
+                            aria-valuenow={Number(effDur.toFixed(1))}
+                            data-trim-handle="end"
+                            onPointerDown={(e) => startClipInteraction(tr, 'trim-end', e)}
+                            onKeyDown={(e) => handleTrimKeyDown(tr, 'trim-end', e)}
+                            title={`Drag bar to adjust time period (${effDur.toFixed(1)}s) · Arrow keys nudge 0.1s`}
+                            className="h-full w-2 flex-shrink-0 flex items-center justify-center cursor-ew-resize bg-black/25 hover:bg-white/25 focus:outline-none focus:bg-white/30 transition-colors"
+                            style={{ borderLeft: `1px solid ${tr.color}55` }}
+                          >
+                            <span
+                              className="w-[2px] h-2.5 rounded-full opacity-75 group-hover:opacity-100 pointer-events-none"
+                              style={{ background: isSel ? '#e9d5ff' : tr.color }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
         </div>

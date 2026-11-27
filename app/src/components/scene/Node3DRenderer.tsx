@@ -1,7 +1,7 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { ThreeEvent, useFrame } from '@react-three/fiber';
-import { Html, RoundedBox, Text } from '@react-three/drei';
+import { RoundedBox, Text } from '@react-three/drei';
 import {
   ApiGatewayConfig,
   ComputingDeviceConfig,
@@ -16,6 +16,13 @@ import {
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import { WireframeBox3D, getNodeLocalBounds } from './SelectionBounds3D';
 import { findClosestPortId, getPortWorldPosition } from '../../engine/pathGeometry';
+import { resolveTextStyle } from '../inspector/TextStyleSection';
+import { CanvasLabelBox } from './CanvasLabelBox';
+import {
+  getEffectiveLabelMode,
+  getNodeLabelPositions,
+  isVec3NonZero,
+} from '../../engine/labelLayout';
 
 interface Node3DRendererProps {
   node: SceneNode;
@@ -91,12 +98,10 @@ const getMaterialProps = (
 // ---------------- SERVER 3D MODEL ----------------
 const ServerModel: React.FC<{
   config: ServerConfig;
-  isPlaying: boolean;
   nodeOpacity?: number;
   materialOverride?: string;
 }> = ({
   config,
-  isPlaying,
   nodeOpacity = 1,
   materialOverride,
 }) => {
@@ -110,12 +115,18 @@ const ServerModel: React.FC<{
   const effectiveMat = materialOverride ?? config.materialType;
   const serverCount = Math.max(1, Math.min(4, config.serverCount ?? 1));
 
-  useFrame((_, delta) => {
-    if (fanGroupRef.current && config.fanAnimations && isOnline && isPlaying) {
-      fanGroupRef.current.children.forEach((fan, idx) => {
-        fan.rotation.z += delta * (6 + idx * 0.7);
+  useFrame(() => {
+    if (!fanGroupRef.current) return;
+    if (!config.fanAnimations || !isOnline) {
+      fanGroupRef.current.children.forEach((fan) => {
+        fan.rotation.z = 0;
       });
+      return;
     }
+    const t = useWorkspaceStore.getState().currentTime;
+    fanGroupRef.current.children.forEach((fan, idx) => {
+      fan.rotation.z = t * (6 + idx * 0.7);
+    });
   });
 
   let currentY = 0.14;
@@ -252,9 +263,8 @@ const ServerModel: React.FC<{
 };
 
 // ---------------- USER GROUP 3D MODEL ----------------
-const UserGroupModel: React.FC<{ config: UserGroupConfig; isPlaying: boolean }> = ({
+const UserGroupModel: React.FC<{ config: UserGroupConfig }> = ({
   config,
-  isPlaying,
 }) => {
   const groupRef = useRef<THREE.Group>(null);
   const count = Math.max(1, Math.min(100, config.userCount));
@@ -278,16 +288,34 @@ const UserGroupModel: React.FC<{ config: UserGroupConfig; isPlaying: boolean }> 
     return pts;
   }, [visualCount, spreadFactor]);
 
-  useFrame((state) => {
-    if (!groupRef.current || !isPlaying || config.activityStatus === 'offline') return;
-    const t = state.clock.elapsedTime;
+  useFrame(() => {
+    if (!groupRef.current) return;
+    if (config.activityStatus === 'offline' || config.animationStyle === 'static') {
+      groupRef.current.rotation.y = 0;
+      groupRef.current.scale.set(1, 1, 1);
+      groupRef.current.children.forEach((child) => {
+        child.position.y = 0.14;
+      });
+      return;
+    }
+    const t = useWorkspaceStore.getState().currentTime;
     if (config.animationStyle === 'idle_bob') {
+      groupRef.current.rotation.y = 0;
+      groupRef.current.scale.set(1, 1, 1);
       groupRef.current.children.forEach((child, i) => {
         child.position.y = 0.14 + Math.sin(t * 2.5 + i * 0.7) * 0.04;
       });
     } else if (config.animationStyle === 'orbit') {
+      groupRef.current.scale.set(1, 1, 1);
+      groupRef.current.children.forEach((child) => {
+        child.position.y = 0.14;
+      });
       groupRef.current.rotation.y = t * 0.55;
     } else if (config.animationStyle === 'pulse') {
+      groupRef.current.rotation.y = 0;
+      groupRef.current.children.forEach((child) => {
+        child.position.y = 0.14;
+      });
       const s = 1 + Math.sin(t * 3.2) * 0.06;
       groupRef.current.scale.set(s, s, s);
     }
@@ -372,12 +400,10 @@ const UserGroupModel: React.FC<{ config: UserGroupConfig; isPlaying: boolean }> 
 // ---------------- DATABASE 3D MODEL ----------------
 const DatabaseModel: React.FC<{
   config: DatabaseConfig;
-  isPlaying: boolean;
   nodeOpacity?: number;
   materialOverride?: string;
 }> = ({
   config,
-  isPlaying,
   nodeOpacity = 1,
   materialOverride,
 }) => {
@@ -389,9 +415,14 @@ const DatabaseModel: React.FC<{
   const replicas = Math.max(0, Math.min(4, config.replicas ?? 0));
   const effectiveMat = materialOverride ?? 'anodized';
 
-  useFrame((state) => {
-    if (!ringRef.current || !isPlaying || !config.queryAnimation) return;
-    const t = state.clock.elapsedTime;
+  useFrame(() => {
+    if (!ringRef.current) return;
+    if (!config.queryAnimation) {
+      ringRef.current.rotation.z = 0;
+      ringRef.current.scale.set(1, 1, 1);
+      return;
+    }
+    const t = useWorkspaceStore.getState().currentTime;
     ringRef.current.rotation.z = t * 1.8;
     const pulse = 1 + Math.sin(t * 4) * 0.06;
     ringRef.current.scale.set(pulse, pulse, 1);
@@ -470,15 +501,17 @@ const DatabaseModel: React.FC<{
 };
 
 // ---------------- API GATEWAY 3D MODEL ----------------
-const ApiGatewayModel: React.FC<{ config: ApiGatewayConfig; isPlaying: boolean }> = ({
+const ApiGatewayModel: React.FC<{ config: ApiGatewayConfig }> = ({
   config,
-  isPlaying,
 }) => {
   const rotorRef = useRef<THREE.Mesh>(null);
-  useFrame((_, delta) => {
-    if (rotorRef.current && config.processingAnimation && isPlaying) {
-      rotorRef.current.rotation.y += delta * 1.4;
+  useFrame(() => {
+    if (!rotorRef.current) return;
+    if (!config.processingAnimation) {
+      rotorRef.current.rotation.y = 0;
+      return;
     }
+    rotorRef.current.rotation.y = useWorkspaceStore.getState().currentTime * 1.4;
   });
 
   const ingress = Math.min(6, Math.max(1, config.entryPoints));
@@ -530,39 +563,162 @@ const ApiGatewayModel: React.FC<{ config: ApiGatewayConfig; isPlaying: boolean }
 // ---------------- NETWORK / COMPUTING / SOFTWARE / CUSTOM MODELS ----------------
 const GenericSpecializedModel: React.FC<{
   node: SceneNode;
-  isPlaying: boolean;
-}> = ({ node, isPlaying }) => {
+  isSelected?: boolean;
+  nodeOpacity?: number;
+  materialOverride?: string;
+}> = ({ node, isSelected = false, nodeOpacity = 1, materialOverride }) => {
   const animRef = useRef<THREE.Group>(null);
+  const frontTextRef = useRef<THREE.Group>(null);
+  const backTextRef = useRef<THREE.Group>(null);
   const { config, type } = node;
 
-  useFrame((state, delta) => {
-    if (!animRef.current || !isPlaying) return;
-    const t = state.clock.elapsedTime;
+  useFrame((state) => {
+    if (!animRef.current) return;
+    if (config.kind === 'custom' && config.geometryType === 'text') {
+      if (frontTextRef.current && backTextRef.current) {
+        const camLocalZ = animRef.current.worldToLocal(state.camera.position.clone()).z;
+        const showFront = camLocalZ >= 0;
+        frontTextRef.current.visible = showFront;
+        backTextRef.current.visible = !showFront;
+      }
+    }
+    const t = useWorkspaceStore.getState().currentTime;
     if (config.kind === 'custom') {
-      if (config.animationBehavior === 'spin') animRef.current.rotation.y += delta * 1.2;
-      if (config.animationBehavior === 'float')
-        animRef.current.position.y = 0.55 + Math.sin(t * 2.2) * 0.1;
+      const baseY =
+        config.geometryType === 'text'
+          ? Math.max(0.32, config.height) / 2 + 0.06
+          : 0.16 + config.height / 2;
+      if (config.animationBehavior !== 'spin' && config.animationBehavior !== 'orbit') {
+        animRef.current.rotation.y = 0;
+      }
+      if (config.animationBehavior !== 'float') {
+        animRef.current.position.y = baseY;
+      }
+      if (config.animationBehavior !== 'pulse') {
+        animRef.current.scale.set(1, 1, 1);
+      }
+      if (config.animationBehavior === 'spin') animRef.current.rotation.y = t * 1.2;
+      if (config.animationBehavior === 'float') {
+        animRef.current.position.y = baseY + Math.sin(t * 2.2) * 0.1;
+      }
       if (config.animationBehavior === 'pulse') {
         const s = 1 + Math.sin(t * 3) * 0.08;
         animRef.current.scale.set(s, s, s);
       }
       if (config.animationBehavior === 'orbit') animRef.current.rotation.y = t * 1.4;
-    } else if (config.kind === 'software' && config.processingAnimation) {
-      animRef.current.rotation.y += delta * 0.65;
-    } else if (config.kind === 'network' && config.pulseAnimation) {
-      const s = 1 + Math.sin(t * 2.5) * 0.03;
-      animRef.current.scale.set(s, 1, s);
+    } else if (config.kind === 'software') {
+      animRef.current.rotation.y = config.processingAnimation ? t * 0.65 : 0;
+    } else if (config.kind === 'network') {
+      if (config.pulseAnimation) {
+        const s = 1 + Math.sin(t * 2.5) * 0.03;
+        animRef.current.scale.set(s, 1, s);
+      } else {
+        animRef.current.scale.set(1, 1, 1);
+      }
     }
   });
 
   if (config.kind === 'custom') {
     const c = config as CustomObjectConfig;
+    if (c.geometryType === 'text_2d') {
+      const plaqueW = Math.max(0.6, c.width);
+      const plaqueH = Math.max(0.32, c.height);
+      return (
+        <group>
+          <mesh position={[0, plaqueH / 2 + 0.04, 0]} userData={{ isOverlayHelper: true }}>
+            <boxGeometry args={[plaqueW, plaqueH, 0.24]} />
+            <meshBasicMaterial transparent opacity={0} depthWrite={false} />
+          </mesh>
+        </group>
+      );
+    }
+
+    if (c.geometryType === 'text') {
+      const ts = resolveTextStyle(node.textStyle);
+      const textColor = node.textStyle?.color ?? c.bodyColor;
+      const textOpacity = Math.min(nodeOpacity, c.opacity, ts.colorOpacity ?? 1);
+      const plaqueW = Math.max(0.6, c.width);
+      const plaqueH = Math.max(0.32, c.height);
+      const plaqueD = Math.max(0.06, c.depth * 0.35);
+      const bgAlpha = node.textStyle ? ts.bgOpacity : 0.65;
+      const showPlaque = bgAlpha > 0.02 || (materialOverride ?? c.materialType) === 'wireframe';
+      const plaqueMat = getMaterialProps(
+        materialOverride ?? c.materialType,
+        node.textStyle ? ts.bgColor : '#1f1c24',
+        isSelected ? '#8b5cf6' : '#000000',
+        isSelected ? 0.14 : 0,
+        Math.min(nodeOpacity, c.opacity, bgAlpha * 0.9)
+      );
+      const glyphScaleX = Math.max(0.35, plaqueW / 1.8);
+      const glyphScaleY = Math.max(0.35, plaqueH / 0.6);
+      const glyphText = c.textContent || c.objectName;
+      const frontZ = showPlaque ? plaqueD / 2 + 0.014 : 0.002;
+
+      return (
+        <group>
+          <group ref={animRef} position={[0, plaqueH / 2 + 0.06, 0]}>
+            {/* Full WxHxD hit volume so dragging/selecting text in 3D hits anywhere on the box */}
+            <mesh userData={{ isOverlayHelper: true }}>
+              <boxGeometry args={[plaqueW, plaqueH, Math.max(0.24, plaqueD)]} />
+              <meshBasicMaterial transparent opacity={0} depthWrite={false} />
+            </mesh>
+
+            {showPlaque && (
+              <RoundedBox args={[plaqueW, plaqueH, plaqueD]} radius={0.04} castShadow receiveShadow>
+                <meshStandardMaterial {...plaqueMat} />
+              </RoundedBox>
+            )}
+
+            <group scale={[glyphScaleX, glyphScaleY, 1]}>
+              <group ref={frontTextRef}>
+                <Text
+                  position={[0, 0, frontZ]}
+                  fontSize={0.25 * (ts.size / 12)}
+                  maxWidth={ts.boxWidth ? (ts.boxWidth / 140) * 1.72 : 1.72}
+                  color={textColor}
+                  fillOpacity={textOpacity}
+                  fontWeight={ts.bold ? 700 : 600}
+                  fontStyle={ts.italic ? 'italic' : 'normal'}
+                  textAlign={ts.align ?? 'center'}
+                  anchorX="center"
+                  anchorY="middle"
+                  outlineWidth={0.012}
+                  outlineColor="#141312"
+                >
+                  {glyphText}
+                </Text>
+              </group>
+              <group ref={backTextRef} visible={false}>
+                <Text
+                  position={[0, 0, -frontZ]}
+                  rotation={[0, Math.PI, 0]}
+                  fontSize={0.25 * (ts.size / 12)}
+                  maxWidth={ts.boxWidth ? (ts.boxWidth / 140) * 1.72 : 1.72}
+                  color={textColor}
+                  fillOpacity={textOpacity}
+                  fontWeight={ts.bold ? 700 : 600}
+                  fontStyle={ts.italic ? 'italic' : 'normal'}
+                  textAlign={ts.align ?? 'center'}
+                  anchorX="center"
+                  anchorY="middle"
+                  outlineWidth={0.012}
+                  outlineColor="#141312"
+                >
+                  {glyphText}
+                </Text>
+              </group>
+            </group>
+          </group>
+        </group>
+      );
+    }
+
     const mat = getMaterialProps(
-      c.materialType,
+      materialOverride ?? c.materialType,
       c.bodyColor,
       c.accentColor,
-      c.materialType === 'wireframe' ? 0.5 : 0.15,
-      c.opacity
+      (materialOverride ?? c.materialType) === 'wireframe' ? 0.5 : 0.15,
+      Math.min(nodeOpacity, c.opacity)
     );
     return (
       <group>
@@ -570,11 +726,7 @@ const GenericSpecializedModel: React.FC<{
           <meshStandardMaterial color="#221f26" roughness={0.7} />
         </RoundedBox>
         <group ref={animRef} position={[0, 0.16 + c.height / 2, 0]}>
-          {c.geometryType === 'text' ? (
-            <Text fontSize={0.34} color={c.bodyColor} anchorX="center" anchorY="middle" outlineWidth={0.015} outlineColor="#141312">
-              {c.textContent || c.objectName}
-            </Text>
-          ) : c.geometryType === 'empty' ? (
+          {c.geometryType === 'empty' ? (
             <mesh>
               <boxGeometry args={[c.width, c.height, c.depth]} />
               <meshStandardMaterial color={c.bodyColor} wireframe transparent opacity={0.5} />
@@ -786,22 +938,39 @@ export const Node3DRenderer: React.FC<Node3DRendererProps> = ({
   const selectNode = useWorkspaceStore((s) => s.selectNode);
   const transformMode = useWorkspaceStore((s) => s.transformMode);
   const isSpaceHandActive = useWorkspaceStore((s) => s.isSpaceHandActive);
+  const isPresenting = useWorkspaceStore((s) => s.isPresenting);
   const connectingFrom = useWorkspaceStore((s) => s.connectingFrom);
   const startConnecting = useWorkspaceStore((s) => s.startConnecting);
   const cancelConnecting = useWorkspaceStore((s) => s.cancelConnecting);
   const completeConnection = useWorkspaceStore((s) => s.completeConnection);
-  const playbackState = useWorkspaceStore((s) => s.playbackState);
+  const placeTextNode = useWorkspaceStore((s) => s.placeTextNode);
+  const place2DTextNode = useWorkspaceStore((s) => s.place2DTextNode);
   const hoveredNodeId = useWorkspaceStore((s) => s.hoveredNodeId);
   const hoveredGroupId = useWorkspaceStore((s) => s.hoveredGroupId);
   const setHoveredNode = useWorkspaceStore((s) => s.setHoveredNode);
+  const renamingTarget = useWorkspaceStore((s) => s.renamingTarget);
+  const setRenamingTarget = useWorkspaceStore((s) => s.setRenamingTarget);
+  const renameNode = useWorkspaceStore((s) => s.renameNode);
+  const updateNodeLabelPlacement = useWorkspaceStore((s) => s.updateNodeLabelPlacement);
+  const updateNodeTextStyle = useWorkspaceStore((s) => s.updateNodeTextStyle);
+  const activeScene = useWorkspaceStore((s) => s.getActiveScene());
 
-  const isPlaying = playbackState === 'playing';
+  const isEditingHere =
+    renamingTarget?.kind === 'node' &&
+    renamingTarget.id === node.id &&
+    renamingTarget.source === 'viewport';
+  const defaultNodeSize = activeScene.defaultNodeLabelSize ?? 12;
+  const resolvedText = resolveTextStyle(node.textStyle, defaultNodeSize);
+  const labelMode = getEffectiveLabelMode(activeScene);
+
   const isHovered =
-    localHovered ||
-    hoveredNodeId === node.id ||
-    (hoveredGroupId !== null && node.groupId === hoveredGroupId);
-  const isHandBlocked = isSpaceHandActive || transformMode === 'hand';
+    !isPresenting &&
+    (localHovered ||
+      hoveredNodeId === node.id ||
+      (hoveredGroupId !== null && node.groupId === hoveredGroupId));
+  const isHandBlocked = isSpaceHandActive || transformMode === 'hand' || isPresenting;
   const showPorts =
+    !isPresenting &&
     !isHandBlocked &&
     (isSelected || isHovered || transformMode === 'connect' || connectingFrom !== null);
 
@@ -810,6 +979,15 @@ export const Node3DRenderer: React.FC<Node3DRendererProps> = ({
   // Apply general opacity / material override cleanly across child meshes when set on SceneNode
   const nodeOpacity = node.opacity ?? 1;
   const materialOverride = node.materialOverride;
+  const nodeRenderOrder = node.renderOrder ?? 0;
+
+  React.useLayoutEffect(() => {
+    if (!groupRef.current) return;
+    groupRef.current.renderOrder = nodeRenderOrder;
+    groupRef.current.traverse((obj) => {
+      obj.renderOrder = obj.userData?.isOverlayHelper ? nodeRenderOrder + 1 : nodeRenderOrder;
+    });
+  }, [nodeRenderOrder, node.config, node.type, isSelected, isHovered, showPorts]);
 
   React.useLayoutEffect(() => {
     if (!groupRef.current) return;
@@ -820,9 +998,52 @@ export const Node3DRenderer: React.FC<Node3DRendererProps> = ({
         const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
         mats.forEach((m) => {
           if (!m || !(m instanceof THREE.MeshStandardMaterial)) return;
+          if (!materialOverride && nodeOpacity >= 1) {
+            if (m.userData.__overrideApplied && m.userData.__baseMatProps) {
+              const base = m.userData.__baseMatProps as {
+                transparent: boolean;
+                opacity: number;
+                wireframe: boolean;
+                metalness: number;
+                roughness: number;
+              };
+              m.transparent = base.transparent;
+              m.opacity = base.opacity;
+              m.wireframe = base.wireframe;
+              m.metalness = base.metalness;
+              m.roughness = base.roughness;
+              m.needsUpdate = true;
+            }
+            m.userData.__overrideApplied = false;
+            delete m.userData.__baseMatProps;
+            return;
+          }
+
+          if (!m.userData.__baseMatProps) {
+            m.userData.__baseMatProps = {
+              transparent: m.transparent,
+              opacity: m.opacity,
+              wireframe: m.wireframe,
+              metalness: m.metalness,
+              roughness: m.roughness,
+            };
+          }
+          const base = m.userData.__baseMatProps as {
+            transparent: boolean;
+            opacity: number;
+            wireframe: boolean;
+            metalness: number;
+            roughness: number;
+          };
+          m.transparent = base.transparent;
+          m.opacity = base.opacity;
+          m.wireframe = base.wireframe;
+          m.metalness = base.metalness;
+          m.roughness = base.roughness;
+
           if (nodeOpacity < 1) {
             m.transparent = true;
-            m.opacity = nodeOpacity;
+            m.opacity = Math.min(base.opacity, nodeOpacity);
           }
           if (materialOverride) {
             if (materialOverride === 'wireframe') {
@@ -846,6 +1067,7 @@ export const Node3DRenderer: React.FC<Node3DRendererProps> = ({
               }
             }
           }
+          m.userData.__overrideApplied = true;
           m.needsUpdate = true;
         });
       }
@@ -861,6 +1083,20 @@ export const Node3DRenderer: React.FC<Node3DRendererProps> = ({
     }
     if (e.button !== 0) return;
     e.stopPropagation();
+
+    if (transformMode === 'text') {
+      placeTextNode([e.point.x, Math.max(0, e.point.y), e.point.z], {
+        bypassSnap: e.altKey,
+      });
+      return;
+    }
+
+    if (transformMode === 'text_2d') {
+      place2DTextNode([e.point.x, Math.max(0, e.point.y), e.point.z], {
+        bypassSnap: e.altKey,
+      });
+      return;
+    }
 
     if (transformMode === 'connect') {
       const closestPort = findClosestPortId(node, e.point);
@@ -899,25 +1135,55 @@ export const Node3DRenderer: React.FC<Node3DRendererProps> = ({
     }
   };
 
+  const setNodeGroupRef = useCallback(
+    (el: THREE.Group | null) => {
+      groupRef.current = el;
+      onRegisterObject(node.id, el);
+    },
+    [node.id, onRegisterObject]
+  );
+
   if (node.visible === false) return null;
 
-  const badgeText =
-    node.config.kind === 'user_group'
-      ? `${node.name} (×${node.config.userCount})`
-      : node.config.kind === 'server'
-      ? `${node.name} (${node.config.layers.length}L)`
-      : node.name;
+  const is3DTextObjectNode =
+    node.config.kind === 'custom' && node.config.geometryType === 'text';
+  const is2DTextObjectNode =
+    node.config.kind === 'custom' && node.config.geometryType === 'text_2d';
+  const badgeText = is2DTextObjectNode
+    ? node.config.kind === 'custom'
+      ? node.config.textContent || node.name
+      : node.name
+    : node.config.kind === 'user_group'
+    ? `${node.name} (×${node.config.userCount})`
+    : node.config.kind === 'server'
+    ? `${node.name} (${node.config.layers.length}L)`
+    : node.name;
+
+  const nodeLabelPos = getNodeLabelPositions(node);
+
+  const modeAllowsNodeLabel =
+    labelMode === 'all' ||
+    labelMode === 'nodes' ||
+    (labelMode === 'selected' && (isSelected || isHovered));
+  const shouldRenderNodeLabel =
+    isEditingHere ||
+    (is2DTextObjectNode && resolvedText.visible !== false) ||
+    (!is3DTextObjectNode && showLabels && modeAllowsNodeLabel && resolvedText.visible !== false);
 
   return (
-    <group
-      ref={(el) => {
-        groupRef.current = el;
-        onRegisterObject(node.id, el);
+    <>
+      <group
+        ref={setNodeGroupRef}
+        renderOrder={nodeRenderOrder}
+        position={node.position}
+        rotation={node.rotation}
+        scale={node.scale}
+        onPointerDown={handlePointerDown}
+      onDoubleClick={(e) => {
+        if (isHandBlocked || node.locked) return;
+        e.stopPropagation();
+        setRenamingTarget({ kind: 'node', id: node.id, source: 'viewport' });
       }}
-      position={node.position}
-      rotation={node.rotation}
-      scale={node.scale}
-      onPointerDown={handlePointerDown}
       onPointerMove={(e) => {
         if (connectingFrom && connectingFrom.nodeId !== node.id) {
           onHoverConnectionPoint?.(e.point.clone());
@@ -935,7 +1201,7 @@ export const Node3DRenderer: React.FC<Node3DRendererProps> = ({
       }}
     >
       {/* Figma-Style 3D Bounding Box Outline on Selection or Hover */}
-      {(isSelected || isHovered) && (
+      {!isPresenting && (isSelected || isHovered) && (
         <group>
           <WireframeBox3D
             min={localBounds.min}
@@ -961,23 +1227,26 @@ export const Node3DRenderer: React.FC<Node3DRendererProps> = ({
       {node.config.kind === 'server' ? (
         <ServerModel
           config={node.config}
-          isPlaying={isPlaying}
           nodeOpacity={nodeOpacity}
           materialOverride={materialOverride}
         />
       ) : node.config.kind === 'user_group' ? (
-        <UserGroupModel config={node.config} isPlaying={isPlaying} />
+        <UserGroupModel config={node.config} />
       ) : node.config.kind === 'database' ? (
         <DatabaseModel
           config={node.config}
-          isPlaying={isPlaying}
           nodeOpacity={nodeOpacity}
           materialOverride={materialOverride}
         />
       ) : node.config.kind === 'api_gateway' ? (
-        <ApiGatewayModel config={node.config} isPlaying={isPlaying} />
+        <ApiGatewayModel config={node.config} />
       ) : (
-        <GenericSpecializedModel node={node} isPlaying={isPlaying} />
+        <GenericSpecializedModel
+          node={node}
+          isSelected={isSelected}
+          nodeOpacity={nodeOpacity}
+          materialOverride={materialOverride}
+        />
       )}
 
       {/* Interactive Connection Ports */}
@@ -1029,39 +1298,70 @@ export const Node3DRenderer: React.FC<Node3DRendererProps> = ({
             </group>
           );
         })}
+      </group>
 
-      {/* Floating Tactile Pill Label */}
-      {showLabels && (
-        <Html
-          position={[0, node.config.kind === 'server' ? 1.55 : 1.25, 0]}
-          center
-          distanceFactor={11}
-          zIndexRange={[10, 1]}
-          style={{ pointerEvents: 'none' }}
-        >
-          <div
-            style={{
-              background: 'var(--bg-card)',
-              color: 'var(--text-primary)',
-              border: `1.5px solid ${isSelected ? 'var(--accent-primary)' : 'var(--border-strong)'}`,
-              boxShadow: 'var(--shadow-tactile)',
-              borderRadius: '999px',
-              padding: '2px 9px',
-              fontSize: '11px',
-              fontWeight: 700,
-              whiteSpace: 'nowrap',
-              fontFamily: '"JetBrains Mono", monospace',
-              letterSpacing: '-0.02em',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '4px',
-            }}
-          >
-            {node.locked && <span title="Locked">🔒</span>}
-            {badgeText}
-          </div>
-        </Html>
+      {/* World-space Floating Label Box above Node (untransformed by node rotation/scale) */}
+      {shouldRenderNodeLabel && (
+        <CanvasLabelBox
+          labelKey={`node:${node.id}`}
+          kind="node"
+          nodeId={node.id}
+          text={badgeText}
+          editValue={
+            node.config.kind === 'custom' &&
+            (node.config.geometryType === 'text' || node.config.geometryType === 'text_2d')
+              ? node.config.textContent || node.name
+              : node.name
+          }
+          style={resolvedText}
+          anchorWorld={nodeLabelPos.anchor}
+          labelWorldPos={nodeLabelPos.labelPos}
+          currentOffset={node.labelOffset}
+          borderColor={isSelected ? 'var(--accent-primary)' : 'var(--border-strong)'}
+          selected={isSelected}
+          hovered={isHovered}
+          editing={isEditingHere}
+          blocked={isHandBlocked}
+          dragLocked={Boolean(node.locked)}
+          manuallyPositioned={Boolean(node.labelManuallyPositioned)}
+          hasMovedOffset={isVec3NonZero(node.labelOffset)}
+          roundedFull={!resolvedText.boxWidth}
+          prefixNode={node.locked ? <span title="Locked">🔒</span> : undefined}
+          titleHint={
+            node.locked
+              ? 'Locked (click to select · unlock in inspector to edit or move)'
+              : 'Click to select · Drag to move · Double-click to rename'
+          }
+          onSelect={(e) => {
+            if (isHandBlocked) return;
+            selectNode(node.id, { additive: e.shiftKey, deep: e.ctrlKey || e.metaKey });
+          }}
+          onStartEdit={() => {
+            if (isHandBlocked || node.locked) return;
+            setRenamingTarget({ kind: 'node', id: node.id, source: 'viewport' });
+          }}
+          onCommitEdit={(nextVal) => {
+            renameNode(node.id, nextVal);
+            setRenamingTarget(null);
+          }}
+          onCancelEdit={() => setRenamingTarget(null)}
+          onHoverChange={(hov) => {
+            if (hov) {
+              setLocalHovered(true);
+              setHoveredNode(node.id);
+            } else {
+              setLocalHovered(false);
+              if (hoveredNodeId === node.id) setHoveredNode(null);
+            }
+          }}
+          onUpdateOffset={(nextOffset, recordHistory) =>
+            updateNodeLabelPlacement(node.id, nextOffset, true, recordHistory)
+          }
+          onUpdateWidth={(nextWidth, recordHistory) =>
+            updateNodeTextStyle(node.id, { boxWidth: nextWidth }, recordHistory)
+          }
+        />
       )}
-    </group>
+    </>
   );
 };

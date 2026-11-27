@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { ThreeEvent, useThree } from '@react-three/fiber';
 import { Line } from '@react-three/drei';
 import { SceneNode, Vec3 } from '../../types/workspace';
+import { computeCornerResizeUpdates } from '../../engine/pathGeometry';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 
 /**
@@ -40,6 +41,10 @@ export function getNodeLocalBounds(node: SceneNode): { min: Vec3; max: Vec3 } {
     w = 1.75;
     h = 0.95;
     d = 1.5;
+  } else if (cfg.kind === 'custom' && (cfg.geometryType === 'text' || cfg.geometryType === 'text_2d')) {
+    w = Math.max(0.8, cfg.width + 0.16);
+    h = Math.max(0.42, cfg.height + 0.14);
+    d = Math.max(0.28, cfg.depth * 0.45 + 0.12);
   } else if (cfg.kind === 'custom') {
     w = Math.max(1.0, cfg.width + 0.3);
     h = Math.max(0.5, cfg.height + 0.28);
@@ -164,6 +169,8 @@ export const SelectionBoundsOverlay: React.FC<SelectionHandlesProps> = ({
   const dragStateRef = useRef<{
     kind: 'corner' | 'height' | 'rotate';
     cornerSign?: [number, number];
+    startMin: THREE.Vector3;
+    startMax: THREE.Vector3;
     startCenter: THREE.Vector3;
     startBoxSize: THREE.Vector3;
     startNodes: Array<{ id: string; position: Vec3; rotation: Vec3; scale: Vec3 }>;
@@ -212,6 +219,8 @@ export const SelectionBoundsOverlay: React.FC<SelectionHandlesProps> = ({
     dragStateRef.current = {
       kind: 'corner',
       cornerSign: [sx, sz],
+      startMin: combinedBox.min.clone(),
+      startMax: combinedBox.max.clone(),
       startCenter: center.clone(),
       startBoxSize: size.clone(),
       startNodes: selectedNodes.map((n) => ({
@@ -222,46 +231,22 @@ export const SelectionBoundsOverlay: React.FC<SelectionHandlesProps> = ({
       })),
     };
 
-    const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+    const dragPlaneY = Number.isFinite(e.point?.y) ? e.point.y : center.y;
+    const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -dragPlaneY);
     const onMove = (ev: PointerEvent) => {
       const ds = dragStateRef.current;
-      if (!ds || ds.kind !== 'corner') return;
+      if (!ds || ds.kind !== 'corner' || !ds.cornerSign) return;
       const hit = projectPointerToPlane(ev.clientX, ev.clientY, plane);
       if (!hit) return;
 
-      const halfW = Math.max(0.3, ds.startBoxSize.x / 2);
-      const halfD = Math.max(0.3, ds.startBoxSize.z / 2);
-      let rx = Math.max(0.25, Math.abs(hit.x - ds.startCenter.x) / halfW);
-      let rz = Math.max(0.25, Math.abs(hit.z - ds.startCenter.z) / halfD);
-      if (ev.shiftKey) {
-        const uni = (rx + rz) / 2;
-        rx = uni;
-        rz = uni;
-      }
-      const snapOn = activeScene.snapToGrid && !ev.altKey;
-      if (snapOn) {
-        rx = Math.round(rx * 10) / 10;
-        rz = Math.round(rz * 10) / 10;
-      }
-
-      const updates = ds.startNodes.map((sn) => {
-        const dx = sn.position[0] - ds.startCenter.x;
-        const dz = sn.position[2] - ds.startCenter.z;
-        return {
-          id: sn.id,
-          patch: {
-            position: [
-              Number((ds.startCenter.x + dx * rx).toFixed(2)),
-              sn.position[1],
-              Number((ds.startCenter.z + dz * rz).toFixed(2)),
-            ] as Vec3,
-            scale: [
-              Number(Math.max(0.25, sn.scale[0] * rx).toFixed(2)),
-              sn.scale[1],
-              Number(Math.max(0.25, sn.scale[2] * rz).toFixed(2)),
-            ] as Vec3,
-          },
-        };
+      const updates = computeCornerResizeUpdates({
+        startMin: [ds.startMin.x, ds.startMin.y, ds.startMin.z],
+        startMax: [ds.startMax.x, ds.startMax.y, ds.startMax.z],
+        cornerSign: ds.cornerSign,
+        hitPoint: [hit.x, hit.y, hit.z],
+        uniform: ev.shiftKey,
+        snapToGrid: activeScene.snapToGrid && !ev.altKey,
+        startNodes: ds.startNodes,
       });
       updateNodesBatch(updates, false);
     };
@@ -272,10 +257,12 @@ export const SelectionBoundsOverlay: React.FC<SelectionHandlesProps> = ({
       document.body.style.cursor = 'auto';
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
     };
     document.body.style.cursor = 'nwse-resize';
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   };
 
   const beginHeightResize = (e: ThreeEvent<PointerEvent>) => {
@@ -315,10 +302,12 @@ export const SelectionBoundsOverlay: React.FC<SelectionHandlesProps> = ({
       document.body.style.cursor = 'auto';
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
     };
     document.body.style.cursor = 'ns-resize';
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   };
 
   const beginRotate = (e: ThreeEvent<PointerEvent>) => {
@@ -375,10 +364,12 @@ export const SelectionBoundsOverlay: React.FC<SelectionHandlesProps> = ({
       document.body.style.cursor = 'auto';
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
     };
     document.body.style.cursor = 'grabbing';
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   };
 
   const corners: Array<[number, number]> = [

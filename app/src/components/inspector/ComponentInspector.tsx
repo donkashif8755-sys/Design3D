@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   BookmarkPlus,
   Cable,
@@ -13,9 +13,9 @@ import {
 } from 'lucide-react';
 import {
   ApiGatewayConfig,
-  ComponentConfig,
   ComputingDeviceConfig,
   CustomObjectConfig,
+  DEFAULT_TEXT_STYLE,
   DatabaseConfig,
   MaterialOverrideType,
   NetworkDeviceConfig,
@@ -24,9 +24,12 @@ import {
   SoftwareServiceConfig,
   UserGroupConfig,
 } from '../../types/workspace';
-import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { createId, useWorkspaceStore } from '../../store/useWorkspaceStore';
 import { buildPortsForCount } from '../../schema/componentRegistry';
 import { getNodeLocalBounds } from '../scene/SelectionBounds3D';
+import { TextStyleSection, resolveTextStyle, useUndoEditSession } from './TextStyleSection';
+import { isVec3NonZero } from '../../engine/labelLayout';
+import { ToggleSwitch } from '../common/ToggleSwitch';
 
 interface FieldRowProps {
   label: string;
@@ -34,11 +37,11 @@ interface FieldRowProps {
 }
 
 const FieldRow: React.FC<FieldRowProps> = ({ label, children }) => (
-  <div className="flex items-center justify-between gap-2 py-1">
-    <span className="text-[11px] font-medium truncate" style={{ color: 'var(--text-secondary)' }}>
+  <div className="flex items-center justify-between gap-2 py-1 min-w-0">
+    <span className="text-[11px] font-medium min-w-0 truncate" style={{ color: 'var(--text-secondary)' }}>
       {label}
     </span>
-    <div className="flex items-center gap-1.5 flex-shrink-0">{children}</div>
+    <div className="flex items-center justify-end gap-1.5 flex-1 min-w-0">{children}</div>
   </div>
 );
 
@@ -76,14 +79,33 @@ const SectionBox: React.FC<{ title: string; right?: React.ReactNode; children: R
 
 export const ComponentInspector: React.FC<{ node: SceneNode }> = ({ node }) => {
   const [uniformScale, setUniformScale] = useState(false);
+  const [nameDraft, setNameDraft] = useState(node.name);
+  useEffect(() => {
+    setNameDraft(node.name);
+  }, [node.id, node.name]);
+
+  const opacitySession = useUndoEditSession();
+  const colorSession = useUndoEditSession();
+
+  const activeScene = useWorkspaceStore((s) => s.getActiveScene());
   const updateNode = useWorkspaceStore((s) => s.updateNode);
   const updateNodeConfig = useWorkspaceStore((s) => s.updateNodeConfig);
+  const renameNode = useWorkspaceStore((s) => s.renameNode);
+  const updateNodeTextStyle = useWorkspaceStore((s) => s.updateNodeTextStyle);
+  const resetNodeLabelPosition = useWorkspaceStore((s) => s.resetNodeLabelPosition);
+  const updateSceneSettings = useWorkspaceStore((s) => s.updateSceneSettings);
+  const applyTextSizeToAllNodes = useWorkspaceStore((s) => s.applyTextSizeToAllNodes);
   const toggleNodeLock = useWorkspaceStore((s) => s.toggleNodeLock);
   const toggleNodeVisibility = useWorkspaceStore((s) => s.toggleNodeVisibility);
   const startConnecting = useWorkspaceStore((s) => s.startConnecting);
   const duplicateSelection = useWorkspaceStore((s) => s.duplicateSelection);
   const deleteSelection = useWorkspaceStore((s) => s.deleteSelection);
   const saveNodeAsTemplate = useWorkspaceStore((s) => s.saveNodeAsTemplate);
+
+  const defaultNodeSize = activeScene.defaultNodeLabelSize ?? DEFAULT_TEXT_STYLE.size;
+  const resolvedNodeText = resolveTextStyle(node.textStyle, defaultNodeSize);
+  const hasMovedNodeLabel =
+    isVec3NonZero(node.labelOffset) || Boolean(node.labelManuallyPositioned);
 
   const cfg = node.config;
   const localBounds = getNodeLocalBounds(node);
@@ -96,20 +118,29 @@ export const ComponentInspector: React.FC<{ node: SceneNode }> = ({ node }) => {
       ? cfg.gatewayColor
       : cfg.bodyColor;
 
-  const updatePrimaryColor = (color: string) => {
+  const updatePrimaryColor = (color: string, record = false) => {
+    if (node.locked) return;
     if (cfg.kind === 'api_gateway') {
-      updateNodeConfig(node.id, { gatewayColor: color }, true);
+      updateNodeConfig(node.id, { gatewayColor: color }, record);
     } else {
-      updateNodeConfig(node.id, { bodyColor: color }, true);
+      updateNodeConfig(node.id, { bodyColor: color }, record);
     }
   };
 
   const updateDimension = (axis: 0 | 1 | 2, targetVal: number) => {
+    if (node.locked) return;
     const val = Math.max(0.25, Number.isFinite(targetVal) ? targetVal : 1);
+    const scaleAxis = Math.max(0.2, node.scale[axis] || 1);
     if (cfg.kind === 'server') {
-      if (axis === 0) updateNodeConfig(node.id, { width: Number(Math.max(0.5, val - 0.35).toFixed(2)) }, true);
-      else if (axis === 2) updateNodeConfig(node.id, { depth: Number(Math.max(0.5, val - 0.35).toFixed(2)) }, true);
-      else {
+      if (axis === 0) {
+        const count = Math.max(1, Math.min(4, cfg.serverCount ?? 1));
+        const clusterMult = count > 1 ? 1 + (count - 1) * 0.55 : 1;
+        const unscaledW = val / (scaleAxis * clusterMult);
+        updateNodeConfig(node.id, { width: Number(Math.max(0.6, unscaledW - 0.35).toFixed(2)) }, true);
+      } else if (axis === 2) {
+        const unscaledD = val / scaleAxis;
+        updateNodeConfig(node.id, { depth: Number(Math.max(0.6, unscaledD - 0.35).toFixed(2)) }, true);
+      } else {
         const baseH = Math.max(0.4, localBounds.max[1] - localBounds.min[1]);
         const nextScale = [...node.scale] as [number, number, number];
         nextScale[1] = Number(Math.max(0.2, val / baseH).toFixed(2));
@@ -118,16 +149,25 @@ export const ComponentInspector: React.FC<{ node: SceneNode }> = ({ node }) => {
       return;
     }
     if (cfg.kind === 'custom') {
-      if (axis === 0) updateNodeConfig(node.id, { width: val }, true);
-      else if (axis === 1) updateNodeConfig(node.id, { height: val }, true);
-      else updateNodeConfig(node.id, { depth: val }, true);
+      const unscaled = Number(Math.max(0.2, val / scaleAxis).toFixed(2));
+      if (axis === 0) updateNodeConfig(node.id, { width: unscaled }, true);
+      else if (axis === 1) updateNodeConfig(node.id, { height: unscaled }, true);
+      else updateNodeConfig(node.id, { depth: unscaled }, true);
       return;
     }
     if (cfg.kind === 'database') {
       if (axis === 0 || axis === 2) {
-        updateNodeConfig(node.id, { cylinderRadius: Number(Math.max(0.3, val / 2.35).toFixed(2)) }, true);
+        updateNodeConfig(
+          node.id,
+          { cylinderRadius: Number(Math.max(0.32, val / (2.35 * scaleAxis)).toFixed(2)) },
+          true
+        );
       } else {
-        updateNodeConfig(node.id, { cylinderHeight: Number(Math.max(0.4, val - 0.35).toFixed(2)) }, true);
+        updateNodeConfig(
+          node.id,
+          { cylinderHeight: Number(Math.max(0.45, val / scaleAxis - 0.35).toFixed(2)) },
+          true
+        );
       }
       return;
     }
@@ -213,8 +253,9 @@ export const ComponentInspector: React.FC<{ node: SceneNode }> = ({ node }) => {
             </button>
             <button
               onClick={deleteSelection}
-              title="Delete (Del)"
-              className="p-1 rounded hover:opacity-80 text-red-400"
+              disabled={Boolean(node.locked)}
+              title={node.locked ? 'Unlock object before deleting' : 'Delete (Del)'}
+              className="p-1 rounded hover:opacity-80 text-red-400 disabled:opacity-35"
               style={{ background: 'var(--bg-pill)', border: '1px solid var(--border-subtle)' }}
             >
               <Trash2 size={12} />
@@ -224,29 +265,93 @@ export const ComponentInspector: React.FC<{ node: SceneNode }> = ({ node }) => {
 
         <input
           type="text"
-          value={node.name}
-          onChange={(e) => {
-            const v = e.target.value;
-            const nameKey =
-              cfg.kind === 'server'
-                ? 'serverName'
-                : cfg.kind === 'user_group'
-                ? 'userName'
-                : cfg.kind === 'database'
-                ? 'dbName'
-                : cfg.kind === 'api_gateway'
-                ? 'gatewayName'
-                : cfg.kind === 'network' || cfg.kind === 'computing'
-                ? 'deviceName'
-                : cfg.kind === 'software'
-                ? 'serviceName'
-                : 'objectName';
-            updateNodeConfig(node.id, { [nameKey]: v } as Partial<ComponentConfig>, false);
+          aria-label="Component name"
+          disabled={Boolean(node.locked)}
+          value={nameDraft}
+          onChange={(e) => setNameDraft(e.target.value)}
+          onBlur={() => {
+            if (!node.locked && nameDraft.trim() && nameDraft.trim() !== node.name) {
+              renameNode(node.id, nameDraft);
+            } else {
+              setNameDraft(node.name);
+            }
           }}
-          className="w-full font-bold text-[14px] px-2 py-1 rounded-[7px]"
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.currentTarget.blur();
+            } else if (e.key === 'Escape') {
+              setNameDraft(node.name);
+              e.currentTarget.blur();
+            }
+          }}
+          className="w-full font-bold text-[14px] px-2 py-1 rounded-[7px] disabled:opacity-60"
           style={inputStyle}
         />
+
+        {node.locked && (
+          <div
+            className="mt-2 flex items-center justify-between gap-2 px-2 py-1 rounded-[7px] text-[10.5px] font-semibold"
+            style={{
+              background: 'var(--bg-warning-soft)',
+              border: '1px solid rgba(245, 158, 11, 0.45)',
+              color: '#f59e0b',
+            }}
+          >
+            <span>Component is locked</span>
+            <button
+              type="button"
+              onClick={() => toggleNodeLock(node.id)}
+              className="px-2 py-0.5 rounded text-[10px] font-bold"
+              style={{ background: 'var(--bg-panel)', color: 'var(--text-primary)' }}
+            >
+              Unlock
+            </button>
+          </div>
+        )}
       </div>
+
+      {/* Visibility / Lock Status Strip (always enabled so user can inspect or unlock) */}
+      <div
+        className="rounded-[9px] px-2.5 py-1.5 flex items-center justify-between gap-2"
+        style={{
+          background: 'var(--bg-card)',
+          border: '1px solid var(--border-subtle)',
+        }}
+      >
+        <span className="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+          Object State
+        </span>
+        <div className="flex items-center gap-3">
+          <ToggleSwitch
+            size="sm"
+            checked={node.visible !== false}
+            onChange={(checked) => updateNode(node.id, { visible: checked }, true)}
+            label="Show"
+            ariaLabel="Show object"
+          />
+          <ToggleSwitch
+            size="sm"
+            checked={Boolean(node.locked)}
+            onChange={(checked) => updateNode(node.id, { locked: checked }, true)}
+            label="Lock"
+            ariaLabel="Lock object"
+          />
+        </div>
+      </div>
+
+      <fieldset disabled={Boolean(node.locked)} className="space-y-2.5 min-w-0 disabled:opacity-65">
+      {/* Shared Text & Label Styling */}
+      <TextStyleSection
+        value={resolvedNodeText}
+        onChange={(patch, record) => updateNodeTextStyle(node.id, patch, record)}
+        hasCustomPosition={hasMovedNodeLabel}
+        onResetPosition={() => resetNodeLabelPosition(node.id)}
+        defaultSizeLabel="Default Node Size"
+        defaultSizeValue={defaultNodeSize}
+        onChangeDefaultSize={(sz) => updateSceneSettings({ defaultNodeLabelSize: sz }, true)}
+        applyToAllLabel={`Apply ${resolvedNodeText.size}px to all node labels`}
+        onApplySizeToAll={() => applyTextSizeToAllNodes(resolvedNodeText.size)}
+      />
 
       {/* GENERAL PROPERTIES (Transform, W/H/D, Appearance, Visibility & Lock) */}
       <SectionBox
@@ -339,7 +444,13 @@ export const ComponentInspector: React.FC<{ node: SceneNode }> = ({ node }) => {
             max={1}
             step={0.05}
             value={node.opacity ?? 1}
-            onChange={(e) => updateNode(node.id, { opacity: parseFloat(e.target.value) }, false)}
+            onChange={(e) => {
+              opacitySession.ensureSnapshot();
+              updateNode(node.id, { opacity: parseFloat(e.target.value) }, false);
+            }}
+            onPointerUp={opacitySession.endSession}
+            onKeyUp={opacitySession.endSession}
+            onBlur={opacitySession.endSession}
             className="w-24"
           />
         </FieldRow>
@@ -369,27 +480,13 @@ export const ComponentInspector: React.FC<{ node: SceneNode }> = ({ node }) => {
           <input
             type="color"
             value={primaryColor}
-            onChange={(e) => updatePrimaryColor(e.target.value)}
+            onChange={(e) => {
+              colorSession.ensureSnapshot();
+              updatePrimaryColor(e.target.value, false);
+            }}
+            onBlur={colorSession.endSession}
             className="w-7 h-6 bg-transparent border-0 cursor-pointer"
           />
-        </FieldRow>
-        <FieldRow label="Visible / Locked">
-          <label className="flex items-center gap-1 text-[11px]">
-            <input
-              type="checkbox"
-              checked={node.visible !== false}
-              onChange={(e) => updateNode(node.id, { visible: e.target.checked }, true)}
-            />
-            Show
-          </label>
-          <label className="flex items-center gap-1 text-[11px]">
-            <input
-              type="checkbox"
-              checked={Boolean(node.locked)}
-              onChange={(e) => updateNode(node.id, { locked: e.target.checked }, true)}
-            />
-            Lock
-          </label>
         </FieldRow>
       </SectionBox>
 
@@ -402,6 +499,7 @@ export const ComponentInspector: React.FC<{ node: SceneNode }> = ({ node }) => {
       {cfg.kind === 'computing' && <ComputingFields nodeId={node.id} cfg={cfg} />}
       {cfg.kind === 'software' && <SoftwareFields nodeId={node.id} cfg={cfg} />}
       {cfg.kind === 'custom' && <CustomFields node={node} cfg={cfg} />}
+      </fieldset>
 
       {/* Connection Ports */}
       <SectionBox title={`Connection Ports (${node.ports.length})`}>
@@ -432,13 +530,14 @@ export const ComponentInspector: React.FC<{ node: SceneNode }> = ({ node }) => {
 
 const ServerFields: React.FC<{ nodeId: string; cfg: ServerConfig }> = ({ nodeId, cfg }) => {
   const update = useWorkspaceStore((s) => s.updateNodeConfig);
+  const glowSession = useUndoEditSession();
 
   const addLayer = () => {
     const idx = cfg.layers.length + 1;
     const next = [
       ...cfg.layers,
       {
-        id: `layer_${Date.now().toString(36)}`,
+        id: createId('layer'),
         label: `Blade 0${idx}`,
         color: idx % 2 === 0 ? '#453e56' : '#353142',
         height: 0.26,
@@ -500,11 +599,12 @@ const ServerFields: React.FC<{ nodeId: string; cfg: ServerConfig }> = ({ nodeId,
                   className="flex-1 min-w-0"
                   style={inputStyle}
                 />
-                <input
-                  type="checkbox"
+                <ToggleSwitch
+                  size="sm"
                   checked={layer.active}
-                  onChange={(e) => updateLayer(layer.id, { active: e.target.checked })}
-                  title="Active"
+                  onChange={(checked) => updateLayer(layer.id, { active: checked })}
+                  label="Active"
+                  title="Layer active"
                 />
                 <button
                   onClick={() => removeLayer(layer.id)}
@@ -534,94 +634,135 @@ const ServerFields: React.FC<{ nodeId: string; cfg: ServerConfig }> = ({ nodeId,
       </SectionBox>
 
       <SectionBox title="Server Hardware & Chassis">
-        <FieldRow label="Rack Units / Servers">
+        <FieldRow label="Rack Units (U)">
           <input
             type="number"
             min={1}
             max={42}
+            aria-label="Rack units"
             value={cfg.rackUnits}
-            onChange={(e) => update(nodeId, { rackUnits: Math.max(1, parseInt(e.target.value) || 1) })}
-            className="w-14"
+            onChange={(e) => update(nodeId, { rackUnits: Math.max(1, parseInt(e.target.value, 10) || 1) })}
+            className="w-14 text-right tabular-nums"
             style={inputStyle}
-            title="Rack Units (U)"
           />
+        </FieldRow>
+        <FieldRow label="Server Count">
           <input
             type="number"
             min={1}
             max={4}
+            aria-label="Server count"
             value={cfg.serverCount ?? 1}
             onChange={(e) =>
-              update(nodeId, { serverCount: Math.max(1, Math.min(4, parseInt(e.target.value) || 1)) })
+              update(nodeId, { serverCount: Math.max(1, Math.min(4, parseInt(e.target.value, 10) || 1)) })
             }
-            className="w-14"
-            style={inputStyle}
-            title="Server Count (1-4)"
-          />
-        </FieldRow>
-        <FieldRow label="CPU / RAM / Disk (GB)">
-          <input
-            type="number"
-            min={1}
-            value={cfg.cpuCores ?? 16}
-            onChange={(e) => update(nodeId, { cpuCores: parseInt(e.target.value) || 4 })}
-            className="w-12"
-            style={inputStyle}
-            title="CPU Cores"
-          />
-          <input
-            type="number"
-            min={1}
-            value={cfg.memoryGb ?? 64}
-            onChange={(e) => update(nodeId, { memoryGb: parseInt(e.target.value) || 16 })}
-            className="w-12"
-            style={inputStyle}
-            title="RAM (GB)"
-          />
-          <input
-            type="number"
-            min={10}
-            value={cfg.storageGb ?? 1000}
-            onChange={(e) => update(nodeId, { storageGb: parseInt(e.target.value) || 500 })}
-            className="w-14"
-            style={inputStyle}
-            title="Storage (GB)"
-          />
-        </FieldRow>
-        <FieldRow label="Dimensions (W / D)">
-          <input
-            type="number"
-            step={0.1}
-            min={0.6}
-            max={3}
-            value={cfg.width}
-            onChange={(e) => update(nodeId, { width: parseFloat(e.target.value) || 1 })}
-            className="w-14"
-            style={inputStyle}
-          />
-          <input
-            type="number"
-            step={0.1}
-            min={0.6}
-            max={3}
-            value={cfg.depth}
-            onChange={(e) => update(nodeId, { depth: parseFloat(e.target.value) || 1 })}
-            className="w-14"
+            className="w-14 text-right tabular-nums"
             style={inputStyle}
           />
         </FieldRow>
-        <FieldRow label="Body / LED Color">
-          <input
-            type="color"
-            value={cfg.bodyColor}
-            onChange={(e) => update(nodeId, { bodyColor: e.target.value })}
-            className="w-6 h-6 cursor-pointer bg-transparent border-0"
-          />
-          <input
-            type="color"
-            value={cfg.ledColor}
-            onChange={(e) => update(nodeId, { ledColor: e.target.value })}
-            className="w-6 h-6 cursor-pointer bg-transparent border-0"
-          />
+        <div className="space-y-1 py-1">
+          <div className="grid grid-cols-3 gap-1.5">
+            <label className="space-y-0.5">
+              <span className="block text-[10px] font-medium" style={{ color: 'var(--text-muted)' }}>
+                CPU Cores
+              </span>
+              <input
+                type="number"
+                min={1}
+                aria-label="CPU cores"
+                value={cfg.cpuCores ?? 16}
+                onChange={(e) => update(nodeId, { cpuCores: parseInt(e.target.value, 10) || 4 })}
+                className="w-full tabular-nums"
+                style={inputStyle}
+              />
+            </label>
+            <label className="space-y-0.5">
+              <span className="block text-[10px] font-medium" style={{ color: 'var(--text-muted)' }}>
+                RAM (GB)
+              </span>
+              <input
+                type="number"
+                min={1}
+                aria-label="RAM GB"
+                value={cfg.memoryGb ?? 64}
+                onChange={(e) => update(nodeId, { memoryGb: parseInt(e.target.value, 10) || 16 })}
+                className="w-full tabular-nums"
+                style={inputStyle}
+              />
+            </label>
+            <label className="space-y-0.5">
+              <span className="block text-[10px] font-medium" style={{ color: 'var(--text-muted)' }}>
+                Disk (GB)
+              </span>
+              <input
+                type="number"
+                min={10}
+                aria-label="Disk GB"
+                value={cfg.storageGb ?? 1000}
+                onChange={(e) => update(nodeId, { storageGb: parseInt(e.target.value, 10) || 500 })}
+                className="w-full tabular-nums"
+                style={inputStyle}
+              />
+            </label>
+          </div>
+        </div>
+        <FieldRow label="Chassis Size">
+          <label className="flex items-center gap-1 text-[10px]" style={{ color: 'var(--text-muted)' }}>
+            <span className="font-bold">W</span>
+            <input
+              type="number"
+              step={0.1}
+              min={0.6}
+              max={3}
+              aria-label="Chassis width"
+              value={cfg.width}
+              onChange={(e) => update(nodeId, { width: parseFloat(e.target.value) || 1 })}
+              className="w-12 text-right tabular-nums"
+              style={inputStyle}
+            />
+          </label>
+          <label className="flex items-center gap-1 text-[10px]" style={{ color: 'var(--text-muted)' }}>
+            <span className="font-bold">D</span>
+            <input
+              type="number"
+              step={0.1}
+              min={0.6}
+              max={3}
+              aria-label="Chassis depth"
+              value={cfg.depth}
+              onChange={(e) => update(nodeId, { depth: parseFloat(e.target.value) || 1 })}
+              className="w-12 text-right tabular-nums"
+              style={inputStyle}
+            />
+          </label>
+        </FieldRow>
+        <FieldRow label="Colors">
+          <label
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[6px] cursor-pointer text-[10px]"
+            style={{ background: 'var(--bg-input)', border: '1px solid var(--border-subtle)', color: 'var(--text-secondary)' }}
+          >
+            <input
+              type="color"
+              value={cfg.bodyColor}
+              onChange={(e) => update(nodeId, { bodyColor: e.target.value })}
+              className="w-4 h-4 cursor-pointer bg-transparent border-0 p-0"
+              aria-label="Chassis body color"
+            />
+            <span>Body</span>
+          </label>
+          <label
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[6px] cursor-pointer text-[10px]"
+            style={{ background: 'var(--bg-input)', border: '1px solid var(--border-subtle)', color: 'var(--text-secondary)' }}
+          >
+            <input
+              type="color"
+              value={cfg.ledColor}
+              onChange={(e) => update(nodeId, { ledColor: e.target.value })}
+              className="w-4 h-4 cursor-pointer bg-transparent border-0 p-0"
+              aria-label="LED color"
+            />
+            <span>LED</span>
+          </label>
         </FieldRow>
         <FieldRow label="Front Panel">
           <select
@@ -637,7 +778,7 @@ const ServerFields: React.FC<{ nodeId: string; cfg: ServerConfig }> = ({ nodeId,
             <option value="minimal">Minimal</option>
           </select>
         </FieldRow>
-        <FieldRow label="Material & Border">
+        <FieldRow label="Chassis Material">
           <select
             value={cfg.materialType}
             onChange={(e) =>
@@ -650,6 +791,8 @@ const ServerFields: React.FC<{ nodeId: string; cfg: ServerConfig }> = ({ nodeId,
             <option value="matte">Matte</option>
             <option value="glass">Glass</option>
           </select>
+        </FieldRow>
+        <FieldRow label="Edge Border">
           <select
             value={cfg.borderStyle}
             onChange={(e) =>
@@ -662,27 +805,33 @@ const ServerFields: React.FC<{ nodeId: string; cfg: ServerConfig }> = ({ nodeId,
             <option value="wireframe">Wire</option>
           </select>
         </FieldRow>
-        <FieldRow label={`Fans (${cfg.fanCount}) & Spin`}>
+        <FieldRow label={`Cooling Fans (${cfg.fanCount})`}>
           <input
             type="range"
             min={0}
             max={4}
             value={cfg.fanCount}
-            onChange={(e) => update(nodeId, { fanCount: parseInt(e.target.value) })}
-            className="w-20"
-          />
-          <input
-            type="checkbox"
-            checked={cfg.fanAnimations}
-            onChange={(e) => update(nodeId, { fanAnimations: e.target.checked })}
+            onChange={(e) => update(nodeId, { fanCount: parseInt(e.target.value, 10) })}
+            className="w-24"
           />
         </FieldRow>
-        <FieldRow label="LEDs & Power">
-          <input
-            type="checkbox"
-            checked={cfg.ledIndicators}
-            onChange={(e) => update(nodeId, { ledIndicators: e.target.checked })}
+        <FieldRow label="Fan Spin">
+          <ToggleSwitch
+            size="sm"
+            checked={cfg.fanAnimations}
+            onChange={(checked) => update(nodeId, { fanAnimations: checked })}
+            label="Spin fans"
           />
+        </FieldRow>
+        <FieldRow label="Status LEDs">
+          <ToggleSwitch
+            size="sm"
+            checked={cfg.ledIndicators}
+            onChange={(checked) => update(nodeId, { ledIndicators: checked })}
+            label="LEDs lit"
+          />
+        </FieldRow>
+        <FieldRow label="Power Status">
           <select
             value={cfg.powerStatus}
             onChange={(e) =>
@@ -703,7 +852,13 @@ const ServerFields: React.FC<{ nodeId: string; cfg: ServerConfig }> = ({ nodeId,
             max={2}
             step={0.1}
             value={cfg.glowIntensity}
-            onChange={(e) => update(nodeId, { glowIntensity: parseFloat(e.target.value) }, false)}
+            onChange={(e) => {
+              glowSession.ensureSnapshot();
+              update(nodeId, { glowIntensity: parseFloat(e.target.value) }, false);
+            }}
+            onPointerUp={glowSession.endSession}
+            onKeyUp={glowSession.endSession}
+            onBlur={glowSession.endSession}
             className="w-28"
           />
         </FieldRow>
@@ -714,6 +869,8 @@ const ServerFields: React.FC<{ nodeId: string; cfg: ServerConfig }> = ({ nodeId,
 
 const UserGroupFields: React.FC<{ nodeId: string; cfg: UserGroupConfig }> = ({ nodeId, cfg }) => {
   const update = useWorkspaceStore((s) => s.updateNodeConfig);
+  const countSession = useUndoEditSession();
+  const labelSession = useUndoEditSession();
   return (
     <SectionBox title="User Group Configuration">
       <FieldRow label={`User Count (${cfg.userCount})`}>
@@ -722,7 +879,13 @@ const UserGroupFields: React.FC<{ nodeId: string; cfg: UserGroupConfig }> = ({ n
           min={1}
           max={100}
           value={cfg.userCount}
-          onChange={(e) => update(nodeId, { userCount: parseInt(e.target.value) }, false)}
+          onChange={(e) => {
+            countSession.ensureSnapshot();
+            update(nodeId, { userCount: parseInt(e.target.value) }, false);
+          }}
+          onPointerUp={countSession.endSession}
+          onKeyUp={countSession.endSession}
+          onBlur={countSession.endSession}
           className="w-24"
         />
         <input
@@ -741,7 +904,11 @@ const UserGroupFields: React.FC<{ nodeId: string; cfg: UserGroupConfig }> = ({ n
         <input
           type="text"
           value={cfg.label}
-          onChange={(e) => update(nodeId, { label: e.target.value }, false)}
+          onChange={(e) => {
+            labelSession.ensureSnapshot();
+            update(nodeId, { label: e.target.value }, false);
+          }}
+          onBlur={labelSession.endSession}
           className="w-28"
           style={inputStyle}
         />
@@ -822,7 +989,7 @@ const DatabaseFields: React.FC<{ nodeId: string; cfg: DatabaseConfig }> = ({ nod
     const next = [
       ...cfg.storageLayers,
       {
-        id: `dbl_${Date.now().toString(36)}`,
+        id: createId('dbl'),
         label: `Tier ${cfg.storageLayers.length + 1}`,
         color: cfg.layerColor,
         active: true,
@@ -907,70 +1074,84 @@ const DatabaseFields: React.FC<{ nodeId: string; cfg: DatabaseConfig }> = ({ nod
             style={inputStyle}
           />
         </FieldRow>
-        <FieldRow label="Capacity (GB) / Used %">
+        <FieldRow label="Capacity (GB)">
           <input
             type="number"
+            aria-label="Storage capacity GB"
             value={cfg.storageCapacityGb}
-            onChange={(e) => update(nodeId, { storageCapacityGb: parseInt(e.target.value) || 100 })}
-            className="w-16"
+            onChange={(e) => update(nodeId, { storageCapacityGb: parseInt(e.target.value, 10) || 100 })}
+            className="w-16 text-right tabular-nums"
             style={inputStyle}
           />
+        </FieldRow>
+        <FieldRow label="Storage Used (%)">
           <input
             type="number"
             min={0}
             max={100}
+            aria-label="Storage used percent"
             value={cfg.storageUsedPct}
             onChange={(e) =>
-              update(nodeId, { storageUsedPct: Math.max(0, Math.min(100, parseInt(e.target.value) || 0)) })
+              update(nodeId, { storageUsedPct: Math.max(0, Math.min(100, parseInt(e.target.value, 10) || 0)) })
             }
-            className="w-14"
+            className="w-14 text-right tabular-nums"
             style={inputStyle}
           />
         </FieldRow>
-        <FieldRow label="Replicas / Tables">
+        <FieldRow label="Replicas">
           <input
             type="number"
             min={0}
             max={4}
+            aria-label="Replica count"
             value={cfg.replicas ?? 0}
             onChange={(e) =>
-              update(nodeId, { replicas: Math.max(0, Math.min(4, parseInt(e.target.value) || 0)) })
+              update(nodeId, { replicas: Math.max(0, Math.min(4, parseInt(e.target.value, 10) || 0)) })
             }
-            className="w-14"
+            className="w-14 text-right tabular-nums"
             style={inputStyle}
-            title="Replica Nodes (0-4)"
           />
+        </FieldRow>
+        <FieldRow label="Tables Count">
           <input
             type="number"
             min={0}
+            aria-label="Tables count"
             value={cfg.tablesCount ?? 12}
-            onChange={(e) => update(nodeId, { tablesCount: Math.max(0, parseInt(e.target.value) || 0) })}
-            className="w-16"
+            onChange={(e) => update(nodeId, { tablesCount: Math.max(0, parseInt(e.target.value, 10) || 0) })}
+            className="w-16 text-right tabular-nums"
             style={inputStyle}
-            title="Tables / Collections"
           />
         </FieldRow>
-        <FieldRow label="Cylinder (R / H)">
-          <input
-            type="number"
-            step={0.05}
-            min={0.35}
-            max={1.2}
-            value={cfg.cylinderRadius}
-            onChange={(e) => update(nodeId, { cylinderRadius: parseFloat(e.target.value) || 0.5 })}
-            className="w-14"
-            style={inputStyle}
-          />
-          <input
-            type="number"
-            step={0.1}
-            min={0.4}
-            max={2.4}
-            value={cfg.cylinderHeight}
-            onChange={(e) => update(nodeId, { cylinderHeight: parseFloat(e.target.value) || 0.9 })}
-            className="w-14"
-            style={inputStyle}
-          />
+        <FieldRow label="Cylinder">
+          <label className="flex items-center gap-1 text-[10px]" style={{ color: 'var(--text-muted)' }}>
+            <span className="font-bold">R</span>
+            <input
+              type="number"
+              step={0.05}
+              min={0.35}
+              max={1.2}
+              aria-label="Cylinder radius"
+              value={cfg.cylinderRadius}
+              onChange={(e) => update(nodeId, { cylinderRadius: parseFloat(e.target.value) || 0.5 })}
+              className="w-12 text-right tabular-nums"
+              style={inputStyle}
+            />
+          </label>
+          <label className="flex items-center gap-1 text-[10px]" style={{ color: 'var(--text-muted)' }}>
+            <span className="font-bold">H</span>
+            <input
+              type="number"
+              step={0.1}
+              min={0.4}
+              max={2.4}
+              aria-label="Cylinder height"
+              value={cfg.cylinderHeight}
+              onChange={(e) => update(nodeId, { cylinderHeight: parseFloat(e.target.value) || 0.9 })}
+              className="w-12 text-right tabular-nums"
+              style={inputStyle}
+            />
+          </label>
         </FieldRow>
         <FieldRow label="R/W Activity">
           <select
@@ -1001,12 +1182,15 @@ const DatabaseFields: React.FC<{ nodeId: string; cfg: DatabaseConfig }> = ({ nod
             <option value="pulse_core">Pulse Core</option>
           </select>
         </FieldRow>
-        <FieldRow label="Query Pulse & Status">
-          <input
-            type="checkbox"
+        <FieldRow label="Query Pulse">
+          <ToggleSwitch
+            size="sm"
             checked={cfg.queryAnimation}
-            onChange={(e) => update(nodeId, { queryAnimation: e.target.checked })}
+            onChange={(checked) => update(nodeId, { queryAnimation: checked })}
+            label="Animate pulse"
           />
+        </FieldRow>
+        <FieldRow label="Engine Status">
           <select
             value={cfg.activeStatus}
             onChange={(e) =>
@@ -1035,8 +1219,8 @@ const ApiGatewayFields: React.FC<{ nodeId: string; cfg: ApiGatewayConfig }> = ({
           min={1}
           max={8}
           value={cfg.entryPoints}
-          onChange={(e) => update(nodeId, { entryPoints: Math.max(1, parseInt(e.target.value) || 1) })}
-          className="w-16"
+          onChange={(e) => update(nodeId, { entryPoints: Math.max(1, parseInt(e.target.value, 10) || 1) })}
+          className="w-16 text-right tabular-nums"
           style={inputStyle}
         />
       </FieldRow>
@@ -1047,9 +1231,9 @@ const ApiGatewayFields: React.FC<{ nodeId: string; cfg: ApiGatewayConfig }> = ({
           max={8}
           value={cfg.outgoingConnections}
           onChange={(e) =>
-            update(nodeId, { outgoingConnections: Math.max(1, parseInt(e.target.value) || 1) })
+            update(nodeId, { outgoingConnections: Math.max(1, parseInt(e.target.value, 10) || 1) })
           }
-          className="w-16"
+          className="w-16 text-right tabular-nums"
           style={inputStyle}
         />
       </FieldRow>
@@ -1067,22 +1251,26 @@ const ApiGatewayFields: React.FC<{ nodeId: string; cfg: ApiGatewayConfig }> = ({
           <option value="least_conn">Least Conn</option>
         </select>
       </FieldRow>
-      <FieldRow label="Req Counter / Color">
+      <FieldRow label="Request Counter">
         <input
           type="number"
+          aria-label="Request counter"
           value={cfg.requestCounter}
-          onChange={(e) => update(nodeId, { requestCounter: parseInt(e.target.value) || 0 })}
-          className="w-20"
+          onChange={(e) => update(nodeId, { requestCounter: parseInt(e.target.value, 10) || 0 })}
+          className="w-20 text-right tabular-nums"
           style={inputStyle}
         />
+      </FieldRow>
+      <FieldRow label="Gateway Color">
         <input
           type="color"
+          aria-label="Gateway color"
           value={cfg.gatewayColor}
           onChange={(e) => update(nodeId, { gatewayColor: e.target.value })}
           className="w-6 h-6 bg-transparent border-0 cursor-pointer"
         />
       </FieldRow>
-      <FieldRow label="Status / Spin">
+      <FieldRow label="Health Status">
         <select
           value={cfg.statusIndicator}
           onChange={(e) =>
@@ -1094,10 +1282,13 @@ const ApiGatewayFields: React.FC<{ nodeId: string; cfg: ApiGatewayConfig }> = ({
           <option value="degraded">Degraded</option>
           <option value="throttled">Throttled</option>
         </select>
-        <input
-          type="checkbox"
+      </FieldRow>
+      <FieldRow label="Processing Spin">
+        <ToggleSwitch
+          size="sm"
           checked={cfg.processingAnimation}
-          onChange={(e) => update(nodeId, { processingAnimation: e.target.checked })}
+          onChange={(checked) => update(nodeId, { processingAnimation: checked })}
+          label="Spin ring"
         />
       </FieldRow>
     </SectionBox>
@@ -1106,43 +1297,53 @@ const ApiGatewayFields: React.FC<{ nodeId: string; cfg: ApiGatewayConfig }> = ({
 
 const NetworkFields: React.FC<{ nodeId: string; cfg: NetworkDeviceConfig }> = ({ nodeId, cfg }) => {
   const update = useWorkspaceStore((s) => s.updateNodeConfig);
+  const protoSession = useUndoEditSession();
+  const routeSession = useUndoEditSession();
   return (
     <SectionBox title="Network Fabric Parameters">
-      <FieldRow label="Ports / Gbps">
+      <FieldRow label="Port Count">
         <input
           type="number"
           min={1}
           max={64}
+          aria-label="Port count"
           value={cfg.portCount}
-          onChange={(e) => update(nodeId, { portCount: parseInt(e.target.value) || 4 })}
-          className="w-14"
-          style={inputStyle}
-        />
-        <input
-          type="number"
-          min={1}
-          value={cfg.throughputGbps}
-          onChange={(e) => update(nodeId, { throughputGbps: parseInt(e.target.value) || 10 })}
-          className="w-16"
+          onChange={(e) => update(nodeId, { portCount: parseInt(e.target.value, 10) || 4 })}
+          className="w-14 text-right tabular-nums"
           style={inputStyle}
         />
       </FieldRow>
-      <FieldRow label="Rules / Antennas">
+      <FieldRow label="Throughput (Gbps)">
+        <input
+          type="number"
+          min={1}
+          aria-label="Throughput Gbps"
+          value={cfg.throughputGbps}
+          onChange={(e) => update(nodeId, { throughputGbps: parseInt(e.target.value, 10) || 10 })}
+          className="w-16 text-right tabular-nums"
+          style={inputStyle}
+        />
+      </FieldRow>
+      <FieldRow label="Firewall Rules">
         <input
           type="number"
           min={0}
+          aria-label="Rule count"
           value={cfg.ruleCount}
-          onChange={(e) => update(nodeId, { ruleCount: parseInt(e.target.value) || 0 })}
-          className="w-16"
+          onChange={(e) => update(nodeId, { ruleCount: parseInt(e.target.value, 10) || 0 })}
+          className="w-16 text-right tabular-nums"
           style={inputStyle}
         />
+      </FieldRow>
+      <FieldRow label="Antennas">
         <input
           type="number"
           min={0}
           max={4}
+          aria-label="Antenna count"
           value={cfg.antennaCount}
-          onChange={(e) => update(nodeId, { antennaCount: parseInt(e.target.value) || 0 })}
-          className="w-14"
+          onChange={(e) => update(nodeId, { antennaCount: parseInt(e.target.value, 10) || 0 })}
+          className="w-14 text-right tabular-nums"
           style={inputStyle}
         />
       </FieldRow>
@@ -1150,7 +1351,11 @@ const NetworkFields: React.FC<{ nodeId: string; cfg: NetworkDeviceConfig }> = ({
         <input
           type="text"
           value={cfg.protocol ?? 'TCP / BGP'}
-          onChange={(e) => update(nodeId, { protocol: e.target.value }, false)}
+          onChange={(e) => {
+            protoSession.ensureSnapshot();
+            update(nodeId, { protocol: e.target.value }, false);
+          }}
+          onBlur={protoSession.endSession}
           className="w-28"
           style={inputStyle}
         />
@@ -1159,37 +1364,55 @@ const NetworkFields: React.FC<{ nodeId: string; cfg: NetworkDeviceConfig }> = ({
         <input
           type="text"
           value={cfg.routingConfig ?? 'Default L3'}
-          onChange={(e) => update(nodeId, { routingConfig: e.target.value }, false)}
+          onChange={(e) => {
+            routeSession.ensureSnapshot();
+            update(nodeId, { routingConfig: e.target.value }, false);
+          }}
+          onBlur={routeSession.endSession}
           className="w-28"
           style={inputStyle}
         />
       </FieldRow>
-      <FieldRow label="Body / Accent">
-        <input
-          type="color"
-          value={cfg.bodyColor}
-          onChange={(e) => update(nodeId, { bodyColor: e.target.value })}
-          className="w-6 h-6 bg-transparent border-0 cursor-pointer"
-        />
-        <input
-          type="color"
-          value={cfg.accentColor}
-          onChange={(e) => update(nodeId, { accentColor: e.target.value })}
-          className="w-6 h-6 bg-transparent border-0 cursor-pointer"
-        />
+      <FieldRow label="Colors">
+        <label
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[6px] cursor-pointer text-[10px]"
+          style={{ background: 'var(--bg-input)', border: '1px solid var(--border-subtle)', color: 'var(--text-secondary)' }}
+        >
+          <input
+            type="color"
+            value={cfg.bodyColor}
+            onChange={(e) => update(nodeId, { bodyColor: e.target.value })}
+            className="w-4 h-4 bg-transparent border-0 cursor-pointer p-0"
+            aria-label="Body color"
+          />
+          <span>Body</span>
+        </label>
+        <label
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[6px] cursor-pointer text-[10px]"
+          style={{ background: 'var(--bg-input)', border: '1px solid var(--border-subtle)', color: 'var(--text-secondary)' }}
+        >
+          <input
+            type="color"
+            value={cfg.accentColor}
+            onChange={(e) => update(nodeId, { accentColor: e.target.value })}
+            className="w-4 h-4 bg-transparent border-0 cursor-pointer p-0"
+            aria-label="Accent color"
+          />
+          <span>Accent</span>
+        </label>
       </FieldRow>
-      <FieldRow label="Shield / Pulse">
-        <input
-          type="checkbox"
+      <FieldRow label="Effects">
+        <ToggleSwitch
+          size="sm"
           checked={cfg.shieldActive}
-          onChange={(e) => update(nodeId, { shieldActive: e.target.checked })}
-          title="Shield plane"
+          onChange={(checked) => update(nodeId, { shieldActive: checked })}
+          label="Shield"
         />
-        <input
-          type="checkbox"
+        <ToggleSwitch
+          size="sm"
           checked={cfg.pulseAnimation}
-          onChange={(e) => update(nodeId, { pulseAnimation: e.target.checked })}
-          title="Pulse animation"
+          onChange={(checked) => update(nodeId, { pulseAnimation: checked })}
+          label="Pulse"
         />
       </FieldRow>
     </SectionBox>
@@ -1203,58 +1426,70 @@ const ComputingFields: React.FC<{ nodeId: string; cfg: ComputingDeviceConfig }> 
   const update = useWorkspaceStore((s) => s.updateNodeConfig);
   return (
     <SectionBox title="Compute Hardware">
-      <FieldRow label="CPU / RAM (GB)">
+      <FieldRow label="CPU Cores">
         <input
           type="number"
           min={1}
+          aria-label="CPU cores"
           value={cfg.cpuCores}
-          onChange={(e) => update(nodeId, { cpuCores: parseInt(e.target.value) || 2 })}
-          className="w-14"
-          style={inputStyle}
-        />
-        <input
-          type="number"
-          min={1}
-          value={cfg.memoryGb}
-          onChange={(e) => update(nodeId, { memoryGb: parseInt(e.target.value) || 4 })}
-          className="w-16"
+          onChange={(e) => update(nodeId, { cpuCores: parseInt(e.target.value, 10) || 2 })}
+          className="w-14 text-right tabular-nums"
           style={inputStyle}
         />
       </FieldRow>
-      <FieldRow label="OS / Instances">
+      <FieldRow label="Memory (GB)">
         <input
-          type="text"
-          value={cfg.osLabel}
-          onChange={(e) => update(nodeId, { osLabel: e.target.value })}
-          className="w-24"
+          type="number"
+          min={1}
+          aria-label="Memory GB"
+          value={cfg.memoryGb}
+          onChange={(e) => update(nodeId, { memoryGb: parseInt(e.target.value, 10) || 4 })}
+          className="w-16 text-right tabular-nums"
           style={inputStyle}
         />
+      </FieldRow>
+      <FieldRow label="OS Label">
+        <input
+          type="text"
+          aria-label="OS label"
+          value={cfg.osLabel}
+          onChange={(e) => update(nodeId, { osLabel: e.target.value })}
+          className="w-28"
+          style={inputStyle}
+        />
+      </FieldRow>
+      <FieldRow label="Instances">
         <input
           type="number"
           min={1}
           max={4}
+          aria-label="Instance count"
           value={cfg.instancesCount}
           onChange={(e) =>
-            update(nodeId, { instancesCount: Math.max(1, Math.min(4, parseInt(e.target.value) || 1)) })
+            update(nodeId, { instancesCount: Math.max(1, Math.min(4, parseInt(e.target.value, 10) || 1)) })
           }
-          className="w-12"
+          className="w-14 text-right tabular-nums"
           style={inputStyle}
         />
       </FieldRow>
-      <FieldRow label="Provider / Region">
+      <FieldRow label="Cloud Provider">
         <input
           type="text"
+          aria-label="Cloud provider"
           value={cfg.provider ?? 'AWS'}
           onChange={(e) => update(nodeId, { provider: e.target.value }, false)}
-          className="w-16"
+          className="w-24"
           style={inputStyle}
           placeholder="Provider"
         />
+      </FieldRow>
+      <FieldRow label="Region">
         <input
           type="text"
+          aria-label="Region"
           value={cfg.region ?? 'us-east-1'}
           onChange={(e) => update(nodeId, { region: e.target.value }, false)}
-          className="w-20"
+          className="w-28"
           style={inputStyle}
           placeholder="Region"
         />
@@ -1269,19 +1504,33 @@ const ComputingFields: React.FC<{ nodeId: string; cfg: ComputingDeviceConfig }> 
           placeholder="EC2, EKS..."
         />
       </FieldRow>
-      <FieldRow label="Body / Screen Color">
-        <input
-          type="color"
-          value={cfg.bodyColor}
-          onChange={(e) => update(nodeId, { bodyColor: e.target.value })}
-          className="w-6 h-6 bg-transparent border-0 cursor-pointer"
-        />
-        <input
-          type="color"
-          value={cfg.screenColor}
-          onChange={(e) => update(nodeId, { screenColor: e.target.value })}
-          className="w-6 h-6 bg-transparent border-0 cursor-pointer"
-        />
+      <FieldRow label="Colors">
+        <label
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[6px] cursor-pointer text-[10px]"
+          style={{ background: 'var(--bg-input)', border: '1px solid var(--border-subtle)', color: 'var(--text-secondary)' }}
+        >
+          <input
+            type="color"
+            value={cfg.bodyColor}
+            onChange={(e) => update(nodeId, { bodyColor: e.target.value })}
+            className="w-4 h-4 bg-transparent border-0 cursor-pointer p-0"
+            aria-label="Body color"
+          />
+          <span>Body</span>
+        </label>
+        <label
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[6px] cursor-pointer text-[10px]"
+          style={{ background: 'var(--bg-input)', border: '1px solid var(--border-subtle)', color: 'var(--text-secondary)' }}
+        >
+          <input
+            type="color"
+            value={cfg.screenColor}
+            onChange={(e) => update(nodeId, { screenColor: e.target.value })}
+            className="w-4 h-4 bg-transparent border-0 cursor-pointer p-0"
+            aria-label="Screen color"
+          />
+          <span>Screen</span>
+        </label>
       </FieldRow>
     </SectionBox>
   );
@@ -1294,41 +1543,49 @@ const SoftwareFields: React.FC<{ nodeId: string; cfg: SoftwareServiceConfig }> =
   const update = useWorkspaceStore((s) => s.updateNodeConfig);
   return (
     <SectionBox title="Software Runtime">
-      <FieldRow label="Runtime / Ver">
+      <FieldRow label="Runtime">
         <input
           type="text"
+          aria-label="Runtime name"
           value={cfg.runtime}
           onChange={(e) => update(nodeId, { runtime: e.target.value })}
-          className="w-24"
-          style={inputStyle}
-        />
-        <input
-          type="text"
-          value={cfg.version}
-          onChange={(e) => update(nodeId, { version: e.target.value })}
-          className="w-16"
+          className="w-28"
           style={inputStyle}
         />
       </FieldRow>
-      <FieldRow label="Concurrency / Queue">
+      <FieldRow label="Version">
+        <input
+          type="text"
+          aria-label="Runtime version"
+          value={cfg.version}
+          onChange={(e) => update(nodeId, { version: e.target.value })}
+          className="w-20"
+          style={inputStyle}
+        />
+      </FieldRow>
+      <FieldRow label="Concurrency">
         <input
           type="number"
           min={1}
+          aria-label="Concurrency"
           value={cfg.concurrency}
-          onChange={(e) => update(nodeId, { concurrency: parseInt(e.target.value) || 1 })}
-          className="w-16"
-          style={inputStyle}
-        />
-        <input
-          type="number"
-          min={0}
-          value={cfg.queueDepth}
-          onChange={(e) => update(nodeId, { queueDepth: parseInt(e.target.value) || 0 })}
-          className="w-14"
+          onChange={(e) => update(nodeId, { concurrency: parseInt(e.target.value, 10) || 1 })}
+          className="w-16 text-right tabular-nums"
           style={inputStyle}
         />
       </FieldRow>
-      <FieldRow label="Status / Animate">
+      <FieldRow label="Queue Depth">
+        <input
+          type="number"
+          min={0}
+          aria-label="Queue depth"
+          value={cfg.queueDepth}
+          onChange={(e) => update(nodeId, { queueDepth: parseInt(e.target.value, 10) || 0 })}
+          className="w-14 text-right tabular-nums"
+          style={inputStyle}
+        />
+      </FieldRow>
+      <FieldRow label="Service Status">
         <select
           value={cfg.activeStatus}
           onChange={(e) =>
@@ -1341,25 +1598,42 @@ const SoftwareFields: React.FC<{ nodeId: string; cfg: SoftwareServiceConfig }> =
           <option value="paused">Paused</option>
           <option value="error">Error</option>
         </select>
-        <input
-          type="checkbox"
+      </FieldRow>
+      <FieldRow label="Processing Pulse">
+        <ToggleSwitch
+          size="sm"
           checked={cfg.processingAnimation}
-          onChange={(e) => update(nodeId, { processingAnimation: e.target.checked })}
+          onChange={(checked) => update(nodeId, { processingAnimation: checked })}
+          label="Animate"
         />
       </FieldRow>
-      <FieldRow label="Body / Accent">
-        <input
-          type="color"
-          value={cfg.bodyColor}
-          onChange={(e) => update(nodeId, { bodyColor: e.target.value })}
-          className="w-6 h-6 bg-transparent border-0 cursor-pointer"
-        />
-        <input
-          type="color"
-          value={cfg.accentColor}
-          onChange={(e) => update(nodeId, { accentColor: e.target.value })}
-          className="w-6 h-6 bg-transparent border-0 cursor-pointer"
-        />
+      <FieldRow label="Colors">
+        <label
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[6px] cursor-pointer text-[10px]"
+          style={{ background: 'var(--bg-input)', border: '1px solid var(--border-subtle)', color: 'var(--text-secondary)' }}
+        >
+          <input
+            type="color"
+            value={cfg.bodyColor}
+            onChange={(e) => update(nodeId, { bodyColor: e.target.value })}
+            className="w-4 h-4 bg-transparent border-0 cursor-pointer p-0"
+            aria-label="Body color"
+          />
+          <span>Body</span>
+        </label>
+        <label
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[6px] cursor-pointer text-[10px]"
+          style={{ background: 'var(--bg-input)', border: '1px solid var(--border-subtle)', color: 'var(--text-secondary)' }}
+        >
+          <input
+            type="color"
+            value={cfg.accentColor}
+            onChange={(e) => update(nodeId, { accentColor: e.target.value })}
+            className="w-4 h-4 bg-transparent border-0 cursor-pointer p-0"
+            aria-label="Accent color"
+          />
+          <span>Accent</span>
+        </label>
       </FieldRow>
     </SectionBox>
   );
@@ -1368,12 +1642,13 @@ const SoftwareFields: React.FC<{ nodeId: string; cfg: SoftwareServiceConfig }> =
 const CustomFields: React.FC<{ node: SceneNode; cfg: CustomObjectConfig }> = ({ node, cfg }) => {
   const updateConfig = useWorkspaceStore((s) => s.updateNodeConfig);
   const updateNode = useWorkspaceStore((s) => s.updateNode);
+  const textSession = useUndoEditSession();
 
   const addProp = () => {
     updateConfig(node.id, {
       customProperties: [
         ...cfg.customProperties,
-        { id: `cp_${Date.now().toString(36)}`, key: 'key', value: 'value' },
+        { id: createId('cp'), key: 'key', value: 'value' },
       ],
     });
   };
@@ -1398,50 +1673,81 @@ const CustomFields: React.FC<{ node: SceneNode; cfg: CustomObjectConfig }> = ({ 
             <option value="torus">Torus</option>
             <option value="octahedron">Octahedron</option>
             <option value="text">3D Text</option>
+            <option value="text_2d">2D Flat Text</option>
             <option value="empty">Empty Frame</option>
           </select>
         </FieldRow>
-        {cfg.geometryType === 'text' && (
-          <FieldRow label="3D Text">
+        {(cfg.geometryType === 'text' || cfg.geometryType === 'text_2d') && (
+          <FieldRow label={cfg.geometryType === 'text_2d' ? '2D Text' : '3D Text'}>
             <input
               type="text"
+              aria-label="3D Text content"
               value={cfg.textContent}
-              onChange={(e) => updateConfig(node.id, { textContent: e.target.value }, false)}
-              className="w-32"
+              onChange={(e) => {
+                textSession.ensureSnapshot();
+                const val = e.target.value;
+                updateConfig(
+                  node.id,
+                  {
+                    textContent: val,
+                    ...(val.trim() ? { objectName: val.trim() } : {}),
+                  },
+                  false
+                );
+              }}
+              onBlur={textSession.endSession}
+              className="w-full max-w-[148px]"
               style={inputStyle}
             />
           </FieldRow>
         )}
-        <FieldRow label="Size (W / H / D)">
-          <input
-            type="number"
-            step={0.1}
-            min={0.2}
-            value={cfg.width}
-            onChange={(e) => updateConfig(node.id, { width: parseFloat(e.target.value) || 1 })}
-            className="w-12"
-            style={inputStyle}
-          />
-          <input
-            type="number"
-            step={0.1}
-            min={0.2}
-            value={cfg.height}
-            onChange={(e) => updateConfig(node.id, { height: parseFloat(e.target.value) || 1 })}
-            className="w-12"
-            style={inputStyle}
-          />
-          <input
-            type="number"
-            step={0.1}
-            min={0.2}
-            value={cfg.depth}
-            onChange={(e) => updateConfig(node.id, { depth: parseFloat(e.target.value) || 1 })}
-            className="w-12"
-            style={inputStyle}
-          />
-        </FieldRow>
-        <FieldRow label="Material / Opacity">
+        <div className="space-y-1 py-1">
+          <span className="block text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+            Custom Size
+          </span>
+          <div className="grid grid-cols-3 gap-1">
+            <label className="flex items-center gap-1">
+              <span className="text-[10px] font-bold" style={{ color: 'var(--text-muted)' }}>W</span>
+              <input
+                type="number"
+                step={0.1}
+                min={0.2}
+                aria-label="Custom width"
+                value={cfg.width}
+                onChange={(e) => updateConfig(node.id, { width: parseFloat(e.target.value) || 1 })}
+                className="w-full tabular-nums"
+                style={inputStyle}
+              />
+            </label>
+            <label className="flex items-center gap-1">
+              <span className="text-[10px] font-bold" style={{ color: 'var(--text-muted)' }}>H</span>
+              <input
+                type="number"
+                step={0.1}
+                min={0.2}
+                aria-label="Custom height"
+                value={cfg.height}
+                onChange={(e) => updateConfig(node.id, { height: parseFloat(e.target.value) || 1 })}
+                className="w-full tabular-nums"
+                style={inputStyle}
+              />
+            </label>
+            <label className="flex items-center gap-1">
+              <span className="text-[10px] font-bold" style={{ color: 'var(--text-muted)' }}>D</span>
+              <input
+                type="number"
+                step={0.1}
+                min={0.2}
+                aria-label="Custom depth"
+                value={cfg.depth}
+                onChange={(e) => updateConfig(node.id, { depth: parseFloat(e.target.value) || 1 })}
+                className="w-full tabular-nums"
+                style={inputStyle}
+              />
+            </label>
+          </div>
+        </div>
+        <FieldRow label="Material">
           <select
             value={cfg.materialType}
             onChange={(e) =>
@@ -1456,30 +1762,47 @@ const CustomFields: React.FC<{ node: SceneNode; cfg: CustomObjectConfig }> = ({ 
             <option value="glass">Glass</option>
             <option value="wireframe">Wireframe</option>
           </select>
+        </FieldRow>
+        <FieldRow label="Opacity">
           <input
             type="number"
             step={0.1}
             min={0.1}
             max={1}
+            aria-label="Custom opacity"
             value={cfg.opacity}
             onChange={(e) => updateConfig(node.id, { opacity: parseFloat(e.target.value) || 1 })}
-            className="w-14"
+            className="w-14 text-right tabular-nums"
             style={inputStyle}
           />
         </FieldRow>
         <FieldRow label="Colors">
-          <input
-            type="color"
-            value={cfg.bodyColor}
-            onChange={(e) => updateConfig(node.id, { bodyColor: e.target.value })}
-            className="w-6 h-6 bg-transparent border-0 cursor-pointer"
-          />
-          <input
-            type="color"
-            value={cfg.accentColor}
-            onChange={(e) => updateConfig(node.id, { accentColor: e.target.value })}
-            className="w-6 h-6 bg-transparent border-0 cursor-pointer"
-          />
+          <label
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[6px] cursor-pointer text-[10px]"
+            style={{ background: 'var(--bg-input)', border: '1px solid var(--border-subtle)', color: 'var(--text-secondary)' }}
+          >
+            <input
+              type="color"
+              value={cfg.bodyColor}
+              onChange={(e) => updateConfig(node.id, { bodyColor: e.target.value })}
+              className="w-4 h-4 bg-transparent border-0 cursor-pointer p-0"
+              aria-label="Body color"
+            />
+            <span>Body</span>
+          </label>
+          <label
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[6px] cursor-pointer text-[10px]"
+            style={{ background: 'var(--bg-input)', border: '1px solid var(--border-subtle)', color: 'var(--text-secondary)' }}
+          >
+            <input
+              type="color"
+              value={cfg.accentColor}
+              onChange={(e) => updateConfig(node.id, { accentColor: e.target.value })}
+              className="w-4 h-4 bg-transparent border-0 cursor-pointer p-0"
+              aria-label="Accent color"
+            />
+            <span>Accent</span>
+          </label>
         </FieldRow>
         <FieldRow label="Animation">
           <select

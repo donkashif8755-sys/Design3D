@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Cable,
   ChevronDown,
   ChevronRight,
   Eye,
@@ -14,6 +15,7 @@ import {
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import { COMPONENT_SCHEMAS } from '../../schema/componentRegistry';
 import { SceneGroup, SceneNode } from '../../types/workspace';
+import { InlineTextEditor } from '../common/InlineTextEditor';
 
 interface FlatLayerRow {
   kind: 'group' | 'node';
@@ -25,7 +27,6 @@ interface FlatLayerRow {
 
 export const LayersPanel: React.FC = () => {
   const [query, setQuery] = useState('');
-  const [renameDraft, setRenameDraft] = useState('');
   const [dragState, setDragState] = useState<{ kind: 'node' | 'group'; id: string } | null>(null);
   const [dropTarget, setDropTarget] = useState<{
     kind: 'node' | 'group';
@@ -38,17 +39,23 @@ export const LayersPanel: React.FC = () => {
   const activeScene = useWorkspaceStore((s) => s.getActiveScene());
   const selectedNodeIds = useWorkspaceStore((s) => s.selectedNodeIds);
   const selectedGroupIds = useWorkspaceStore((s) => s.selectedGroupIds);
+  const selectedConnectionId = useWorkspaceStore((s) => s.selectedConnectionId);
   const hoveredNodeId = useWorkspaceStore((s) => s.hoveredNodeId);
   const hoveredGroupId = useWorkspaceStore((s) => s.hoveredGroupId);
+  const hoveredConnectionId = useWorkspaceStore((s) => s.hoveredConnectionId);
   const lastSelectedLayerId = useWorkspaceStore((s) => s.lastSelectedLayerId);
   const renamingTarget = useWorkspaceStore((s) => s.renamingTarget);
   const layerSearchNonce = useWorkspaceStore((s) => s.layerSearchNonce);
 
   const setHoveredNode = useWorkspaceStore((s) => s.setHoveredNode);
   const setHoveredGroup = useWorkspaceStore((s) => s.setHoveredGroup);
+  const setHoveredConnection = useWorkspaceStore((s) => s.setHoveredConnection);
+  const selectConnection = useWorkspaceStore((s) => s.selectConnection);
+  const updateConnection = useWorkspaceStore((s) => s.updateConnection);
   const setRenamingTarget = useWorkspaceStore((s) => s.setRenamingTarget);
   const renameNode = useWorkspaceStore((s) => s.renameNode);
   const renameGroup = useWorkspaceStore((s) => s.renameGroup);
+  const renamePathTitle = useWorkspaceStore((s) => s.renamePathTitle);
   const selectNode = useWorkspaceStore((s) => s.selectNode);
   const selectGroup = useWorkspaceStore((s) => s.selectGroup);
   const setSelectedNodes = useWorkspaceStore((s) => s.setSelectedNodes);
@@ -71,18 +78,6 @@ export const LayersPanel: React.FC = () => {
       }, 20);
     }
   }, [layerSearchNonce]);
-
-  // Seed renameDraft whenever renamingTarget changes
-  useEffect(() => {
-    if (!renamingTarget) return;
-    if (renamingTarget.kind === 'node') {
-      const n = activeScene.nodes.find((x) => x.id === renamingTarget.id);
-      if (n) setRenameDraft(n.name);
-    } else {
-      const g = activeScene.groups.find((x) => x.id === renamingTarget.id);
-      if (g) setRenameDraft(g.name);
-    }
-  }, [renamingTarget, activeScene.nodes, activeScene.groups]);
 
   // Build ordered root entries (groups + ungrouped nodes)
   const orderedRows = useMemo<FlatLayerRow[]>(() => {
@@ -146,13 +141,6 @@ export const LayersPanel: React.FC = () => {
     return rows;
   }, [activeScene.groups, activeScene.nodes, activeScene.layerOrder, query]);
 
-  const commitRename = () => {
-    if (!renamingTarget) return;
-    if (renamingTarget.kind === 'node') renameNode(renamingTarget.id, renameDraft);
-    else renameGroup(renamingTarget.id, renameDraft);
-    setRenamingTarget(null);
-  };
-
   const handleRowClick = (e: React.MouseEvent, row: FlatLayerRow) => {
     if (e.shiftKey && lastSelectedLayerId) {
       const ids = orderedRows.map((r) => r.id);
@@ -179,8 +167,9 @@ export const LayersPanel: React.FC = () => {
     if (row.kind === 'group') {
       selectGroup(row.id, additive);
     } else {
-      // Clicking a layer row directly selects that node (deep=true so child layer inside a group can be picked)
-      selectNode(row.id, { additive, deep: true });
+      // Clicking a layer row directly selects that node (deep=true so child inside a group can be picked)
+      // while keeping normal clicks single-selection rather than viewport Ctrl+Click toggle.
+      selectNode(row.id, { additive, deep: true, toggleUngrouped: false });
     }
   };
 
@@ -252,7 +241,9 @@ export const LayersPanel: React.FC = () => {
             const isHidden = isGroup ? grp?.visible === false : node?.visible === false;
             const isLocked = isGroup ? Boolean(grp?.locked) : Boolean(node?.locked);
             const isRenaming =
-              renamingTarget?.kind === row.kind && renamingTarget.id === row.id;
+              renamingTarget?.kind === row.kind &&
+              renamingTarget.id === row.id &&
+              (renamingTarget.source === 'layers' || !renamingTarget.source);
 
             const isDropBefore =
               dropTarget?.kind === row.kind &&
@@ -317,7 +308,8 @@ export const LayersPanel: React.FC = () => {
                 onClick={(e) => handleRowClick(e, row)}
                 onDoubleClick={(e) => {
                   e.stopPropagation();
-                  setRenamingTarget({ kind: row.kind, id: row.id });
+                  if (isLocked) return;
+                  setRenamingTarget({ kind: row.kind, id: row.id, source: 'layers' });
                 }}
                 onContextMenu={(e) => {
                   e.preventDefault();
@@ -325,7 +317,7 @@ export const LayersPanel: React.FC = () => {
                   if (isGroup && !selectedGroupIds.includes(row.id)) {
                     selectGroup(row.id, false);
                   } else if (!isGroup && !selectedNodeIds.includes(row.id)) {
-                    selectNode(row.id, { deep: true });
+                    selectNode(row.id, { deep: true, toggleUngrouped: false });
                   }
                   setContextMenu({
                     x: e.clientX,
@@ -365,6 +357,7 @@ export const LayersPanel: React.FC = () => {
                         toggleGroupCollapsed(row.id);
                       }}
                       className="p-0.5 opacity-75 hover:opacity-100"
+                      aria-label={grp?.collapsed ? 'Expand group' : 'Collapse group'}
                     >
                       {grp?.collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
                     </button>
@@ -381,33 +374,31 @@ export const LayersPanel: React.FC = () => {
                     />
                   )}
 
-                  {isRenaming ? (
-                    <input
-                      autoFocus
-                      type="text"
-                      value={renameDraft}
-                      onChange={(e) => setRenameDraft(e.target.value)}
-                      onBlur={commitRename}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') commitRename();
-                        if (e.key === 'Escape') setRenamingTarget(null);
+                  <div className="flex-1 min-w-0">
+                    <InlineTextEditor
+                      value={(isGroup ? grp?.name : node?.name) ?? ''}
+                      editing={isRenaming}
+                      allowMultiline={false}
+                      onStartEdit={() => {
+                        if (isLocked) return;
+                        setRenamingTarget({ kind: row.kind, id: row.id, source: 'layers' });
                       }}
-                      onClick={(e) => e.stopPropagation()}
-                      className="flex-1 min-w-0 px-1 py-0.5 rounded text-[11.5px] outline-none"
-                      style={{
+                      onCommit={(nextVal) => {
+                        if (isGroup) renameGroup(row.id, nextVal);
+                        else renameNode(row.id, nextVal);
+                        setRenamingTarget(null);
+                      }}
+                      onCancel={() => setRenamingTarget(null)}
+                      className="block truncate font-medium"
+                      style={{ color: 'var(--text-primary)' }}
+                      inputClassName="w-full px-1 py-0.5 rounded text-[11.5px] outline-none"
+                      inputStyle={{
                         background: 'var(--bg-input)',
                         border: '1px solid var(--accent-primary)',
                         color: 'var(--text-primary)',
                       }}
                     />
-                  ) : (
-                    <span
-                      className="truncate font-medium"
-                      style={{ color: 'var(--text-primary)' }}
-                    >
-                      {isGroup ? grp?.name : node?.name}
-                    </span>
-                  )}
+                  </div>
                 </div>
 
                 <div className="flex items-center gap-0.5 flex-shrink-0">
@@ -420,8 +411,9 @@ export const LayersPanel: React.FC = () => {
                     className={`p-1 rounded ${
                       isLocked ? 'opacity-100 text-amber-400' : 'opacity-0 group-hover:opacity-75'
                     }`}
-                    title={isLocked ? 'Unlock' : 'Lock'}
-                  >
+                      title={isLocked ? 'Unlock' : 'Lock'}
+                      aria-label={isLocked ? 'Unlock layer' : 'Lock layer'}
+                    >
                     {isLocked ? <Lock size={11} /> : <Unlock size={11} />}
                   </button>
                   <button
@@ -434,6 +426,7 @@ export const LayersPanel: React.FC = () => {
                       isHidden ? 'opacity-100' : 'opacity-0 group-hover:opacity-75'
                     }`}
                     title={isHidden ? 'Show' : 'Hide'}
+                    aria-label={isHidden ? 'Show layer' : 'Hide layer'}
                   >
                     {isHidden ? <EyeOff size={11} /> : <Eye size={11} />}
                   </button>
@@ -441,6 +434,95 @@ export const LayersPanel: React.FC = () => {
               </div>
             );
           })
+        )}
+
+        {/* Synced Connection Paths Section */}
+        {activeScene.connections.length > 0 && (
+          <div className="pt-2 mt-2 border-t space-y-0.5" style={{ borderColor: 'var(--border-subtle)' }}>
+            <div className="px-1.5 py-1 text-[10px] font-bold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+              Paths ({activeScene.connections.length})
+            </div>
+            {activeScene.connections
+              .filter((c) => {
+                const q = query.trim().toLowerCase();
+                return (
+                  !q ||
+                  c.label.toLowerCase().includes(q) ||
+                  (c.titleSettings?.text ?? '').toLowerCase().includes(q)
+                );
+              })
+              .map((conn) => {
+                const isSel = selectedConnectionId === conn.id;
+                const isHov = hoveredConnectionId === conn.id;
+                const isRenamingPath =
+                  renamingTarget?.kind === 'path' &&
+                  renamingTarget.id === conn.id &&
+                  (renamingTarget.source === 'layers' || !renamingTarget.source);
+                const pathDisplayName = conn.titleSettings?.text || conn.label;
+                return (
+                  <div
+                    key={conn.id}
+                    onClick={() => selectConnection(conn.id)}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      setRenamingTarget({ kind: 'path', id: conn.id, source: 'layers' });
+                    }}
+                    onMouseEnter={() => setHoveredConnection(conn.id)}
+                    onMouseLeave={() => {
+                      if (hoveredConnectionId === conn.id) setHoveredConnection(null);
+                    }}
+                    className="group flex items-center justify-between gap-1 px-2 py-1 rounded-[6px] cursor-pointer text-[11px]"
+                    style={{
+                      background: isSel
+                        ? 'var(--bg-pill-active)'
+                        : isHov
+                        ? 'var(--bg-card)'
+                        : 'transparent',
+                      opacity: conn.enabled ? 1 : 0.45,
+                    }}
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                      <Cable size={11} style={{ color: conn.request.pathColor, flexShrink: 0 }} />
+                      <div className="flex-1 min-w-0">
+                        <InlineTextEditor
+                          value={pathDisplayName}
+                          editing={isRenamingPath}
+                          allowMultiline={false}
+                          onStartEdit={() =>
+                            setRenamingTarget({ kind: 'path', id: conn.id, source: 'layers' })
+                          }
+                          onCommit={(nextVal) => {
+                            renamePathTitle(conn.id, nextVal);
+                            setRenamingTarget(null);
+                          }}
+                          onCancel={() => setRenamingTarget(null)}
+                          className="block truncate"
+                          style={{ color: 'var(--text-primary)' }}
+                          inputClassName="w-full px-1 py-0.5 rounded text-[11px] outline-none"
+                          inputStyle={{
+                            background: 'var(--bg-input)',
+                            border: '1px solid var(--accent-primary)',
+                            color: 'var(--text-primary)',
+                          }}
+                        />
+                      </div>
+                    </div>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        updateConnection(conn.id, { enabled: !conn.enabled });
+                      }}
+                      className={`p-0.5 rounded ${
+                        !conn.enabled ? 'opacity-100' : 'opacity-0 group-hover:opacity-75'
+                      }`}
+                      title={conn.enabled ? 'Disable path' : 'Enable path'}
+                    >
+                      {conn.enabled ? <Eye size={11} /> : <EyeOff size={11} />}
+                    </button>
+                  </div>
+                );
+              })}
+          </div>
         )}
       </div>
     </div>

@@ -1,24 +1,31 @@
 import React, { useMemo, useRef } from 'react';
 import * as THREE from 'three';
-import { useFrame } from '@react-three/fiber';
-import { Html, Line } from '@react-three/drei';
-import { FlowConfig, SceneNode, WorkspaceConnection } from '../../types/workspace';
+import { ThreeEvent, useFrame } from '@react-three/fiber';
+import { Line } from '@react-three/drei';
+import {
+  FlowConfig,
+  SceneNode,
+  WorkspaceConnection,
+} from '../../types/workspace';
 import { applyEasing, buildConnectionPath, getPortWorldPosition } from '../../engine/pathGeometry';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { resolveTextStyle } from '../inspector/TextStyleSection';
+import { CanvasLabelBox } from './CanvasLabelBox';
+import {
+  clampNum,
+  getEffectiveLabelMode,
+  isVec3NonZero,
+} from '../../engine/labelLayout';
 
 interface FlowRunnerProps {
   flow: FlowConfig;
   curve: THREE.Curve<THREE.Vector3>;
-  showLabel: boolean;
-  isSelected?: boolean;
+  dimmed: boolean;
 }
 
-const FlowRunner: React.FC<FlowRunnerProps> = ({ flow, curve, showLabel, isSelected = false }) => {
+const FlowRunner: React.FC<FlowRunnerProps> = ({ flow, curve, dimmed }) => {
   const packetsRef = useRef<THREE.Group>(null);
   const beamRef = useRef<THREE.Mesh>(null);
-
-  const currentTime = useWorkspaceStore((s) => s.currentTime);
-  const playbackState = useWorkspaceStore((s) => s.playbackState);
 
   const packetCount =
     flow.animationPreset === 'data_stream'
@@ -29,28 +36,26 @@ const FlowRunner: React.FC<FlowRunnerProps> = ({ flow, curve, showLabel, isSelec
 
   const trailDots = flow.trailLength > 0.05 ? 3 : 0;
 
-  useFrame((state) => {
+  useFrame(() => {
     if (!flow.enabled) return;
-    const elapsed =
-      playbackState === 'playing'
-        ? state.clock.elapsedTime
-        : currentTime;
+    const elapsed = useWorkspaceStore.getState().currentTime;
 
     const effectiveDuration = Math.max(0.4, flow.duration / Math.max(0.15, flow.speed * 0.5));
     const tShifted = Math.max(0, elapsed - flow.delay);
 
     if (beamRef.current) {
       const mat = beamRef.current.material as THREE.MeshStandardMaterial;
+      const dimMult = dimmed ? 0.28 : 1;
       if (flow.animationPreset === 'pulsating') {
         const p = 0.45 + 0.55 * (0.5 + 0.5 * Math.sin(elapsed * flow.speed * 3));
-        mat.emissiveIntensity = flow.glowIntensity * p;
-        mat.opacity = flow.opacity * (0.4 + 0.6 * p);
+        mat.emissiveIntensity = flow.glowIntensity * p * dimMult;
+        mat.opacity = flow.opacity * (0.4 + 0.6 * p) * dimMult;
       } else if (flow.animationPreset === 'energy_beam') {
-        mat.emissiveIntensity = flow.glowIntensity * 1.4;
-        mat.opacity = flow.opacity * 0.85;
+        mat.emissiveIntensity = flow.glowIntensity * 1.4 * dimMult;
+        mat.opacity = flow.opacity * 0.85 * dimMult;
       } else {
-        mat.emissiveIntensity = flow.glowIntensity * 0.3;
-        mat.opacity = flow.opacity * 0.5;
+        mat.emissiveIntensity = flow.glowIntensity * 0.3 * dimMult;
+        mat.opacity = flow.opacity * 0.5 * dimMult;
       }
     }
 
@@ -76,7 +81,6 @@ const FlowRunner: React.FC<FlowRunnerProps> = ({ flow, curve, showLabel, isSelec
         }
         headObj.position.copy(pos);
 
-        // Start/End fade behavior
         let scale = 1;
         if (flow.startEndBehavior === 'fade') {
           const edge = Math.min(clampedU, 1 - clampedU);
@@ -87,7 +91,6 @@ const FlowRunner: React.FC<FlowRunnerProps> = ({ flow, curve, showLabel, isSelec
         headObj.scale.setScalar(Math.max(0.01, scale));
       }
 
-      // Trail spheres
       for (let tr = 1; tr <= trailDots; tr++) {
         const trailObj = children[pIdx * stride + tr];
         if (!trailObj) continue;
@@ -103,26 +106,23 @@ const FlowRunner: React.FC<FlowRunnerProps> = ({ flow, curve, showLabel, isSelec
     }
   });
 
-  const tubeGeom = useMemo(() => {
-    if (!flow.enabled || (flow.animationPreset !== 'energy_beam' && flow.animationPreset !== 'pulsating'))
-      return null;
-    return new THREE.TubeGeometry(curve, 44, flow.packetSize * 0.35, 8, false);
-  }, [curve, flow.enabled, flow.animationPreset, flow.packetSize]);
-
-  const labelPos = useMemo(() => curve.getPointAt(0.5), [curve]);
-
   if (!flow.enabled) return null;
+
+  const showBeam =
+    flow.animationPreset === 'energy_beam' || flow.animationPreset === 'pulsating';
+  const effectiveOpacity = dimmed ? flow.opacity * 0.28 : flow.opacity;
 
   return (
     <group>
-      {tubeGeom && (
-        <mesh ref={beamRef} geometry={tubeGeom}>
+      {showBeam && (
+        <mesh ref={beamRef}>
+          <tubeGeometry args={[curve, 44, flow.packetSize * 0.35, 8, false]} />
           <meshStandardMaterial
             color={flow.flowColor}
             emissive={flow.packetColor}
             emissiveIntensity={flow.glowIntensity}
             transparent
-            opacity={flow.opacity * 0.65}
+            opacity={effectiveOpacity * 0.65}
           />
         </mesh>
       )}
@@ -145,7 +145,7 @@ const FlowRunner: React.FC<FlowRunnerProps> = ({ flow, curve, showLabel, isSelec
                 emissive={flow.packetColor}
                 emissiveIntensity={Math.max(0.4, flow.glowIntensity * 1.5)}
                 transparent
-                opacity={flow.opacity}
+                opacity={effectiveOpacity}
               />
             </mesh>
             {Array.from({ length: trailDots }).map((__, trIdx) => (
@@ -156,36 +156,13 @@ const FlowRunner: React.FC<FlowRunnerProps> = ({ flow, curve, showLabel, isSelec
                   emissive={flow.flowColor}
                   emissiveIntensity={flow.glowIntensity * 0.8}
                   transparent
-                  opacity={flow.opacity * 0.5}
+                  opacity={effectiveOpacity * 0.5}
                 />
               </mesh>
             ))}
           </React.Fragment>
         ))}
       </group>
-
-      {showLabel && (isSelected ? (flow.payloadLabel || flow.httpMethod || flow.statusLabel || flow.name) : flow.payloadLabel) && (
-        <Html position={[labelPos.x, labelPos.y + 0.22, labelPos.z]} center distanceFactor={12} zIndexRange={[10, 1]} style={{ pointerEvents: 'none' }}>
-          <div
-            style={{
-              background: 'var(--bg-card)',
-              color: 'var(--text-primary)',
-              border: `1px solid ${flow.packetColor}`,
-              borderRadius: '6px',
-              padding: isSelected ? '1px 6px' : '1px 5px',
-              fontSize: isSelected ? '10px' : '9.5px',
-              fontWeight: 600,
-              whiteSpace: 'nowrap',
-              fontFamily: '"JetBrains Mono", monospace',
-              opacity: isSelected ? 0.96 : 0.85,
-            }}
-          >
-            {flow.httpMethod ? `${flow.httpMethod} · ` : ''}
-            {flow.statusLabel ? `${flow.statusLabel} · ` : ''}
-            {flow.payloadLabel || flow.name}
-          </div>
-        </Html>
-      )}
     </group>
   );
 };
@@ -195,6 +172,8 @@ interface Connection3DRendererProps {
   nodes: SceneNode[];
   isSelected: boolean;
   showLabels: boolean;
+  defaultTitleSize?: number;
+  onSelectPathHit?: (e: ThreeEvent<PointerEvent>, connectionId: string) => void;
 }
 
 export const Connection3DRenderer: React.FC<Connection3DRendererProps> = ({
@@ -202,8 +181,35 @@ export const Connection3DRenderer: React.FC<Connection3DRendererProps> = ({
   nodes,
   isSelected,
   showLabels,
+  defaultTitleSize = 12,
+  onSelectPathHit,
 }) => {
+  const activeScene = useWorkspaceStore((s) => s.getActiveScene());
   const selectConnection = useWorkspaceStore((s) => s.selectConnection);
+  const selectedConnectionId = useWorkspaceStore((s) => s.selectedConnectionId);
+  const hoveredConnectionId = useWorkspaceStore((s) => s.hoveredConnectionId);
+  const setHoveredConnection = useWorkspaceStore((s) => s.setHoveredConnection);
+  const renamingTarget = useWorkspaceStore((s) => s.renamingTarget);
+  const setRenamingTarget = useWorkspaceStore((s) => s.setRenamingTarget);
+  const renamePathTitle = useWorkspaceStore((s) => s.renamePathTitle);
+  const updateConnection = useWorkspaceStore((s) => s.updateConnection);
+  const transformMode = useWorkspaceStore((s) => s.transformMode);
+  const isSpaceHandActive = useWorkspaceStore((s) => s.isSpaceHandActive);
+  const isPresenting = useWorkspaceStore((s) => s.isPresenting);
+  const connectingFrom = useWorkspaceStore((s) => s.connectingFrom);
+
+  const isEditingPathHere =
+    !isPresenting &&
+    renamingTarget?.kind === 'path' &&
+    renamingTarget.id === connection.id &&
+    renamingTarget.source === 'viewport';
+
+  const labelMode = getEffectiveLabelMode(activeScene);
+
+  const isHandBlocked = isSpaceHandActive || transformMode === 'hand' || isPresenting;
+  const isHovered = !isPresenting && hoveredConnectionId === connection.id;
+  const anyPathFocused = !isPresenting && Boolean(selectedConnectionId || hoveredConnectionId);
+  const isDimmed = anyPathFocused && !isSelected && !isHovered;
 
   const sourceNode = nodes.find((n) => n.id === connection.sourceId);
   const targetNode = nodes.find((n) => n.id === connection.targetId);
@@ -246,6 +252,61 @@ export const Connection3DRenderer: React.FC<Connection3DRendererProps> = ({
     return { start, end, reqPath, resPath, extraPaths };
   }, [sourceNode, targetNode, connection]);
 
+  // Invisible wider hit tubes (~12px+ clickable width) for reliable path selection & cycling
+  const hitRadius = Math.max(0.22, connection.thickness * 6.5);
+
+  // Path title settings & unified TextStyle resolution
+  const ts = connection.titleSettings;
+  const fallbackText = connection.request.payloadLabel || (isSelected ? connection.request.name : '');
+  const resolvedStyle = useMemo(
+    () =>
+      resolveTextStyle(
+        {
+          visible: ts?.style?.visible ?? ts?.visible ?? true,
+          color: ts?.style?.color ?? ts?.color,
+          size: ts?.style?.size ?? ts?.size,
+          bold: ts?.style?.bold,
+          italic: ts?.style?.italic,
+          bgColor: ts?.style?.bgColor,
+          bgOpacity: ts?.style?.bgOpacity ?? ts?.bgOpacity,
+          boxWidth: ts?.style?.boxWidth,
+          padding: ts?.style?.padding,
+          showBorder: ts?.style?.showBorder,
+        },
+        defaultTitleSize
+      ),
+    [ts, defaultTitleSize]
+  );
+
+  const titleCfg = useMemo(() => {
+    return {
+      visible: (ts?.visible ?? true) && resolvedStyle.visible !== false,
+      text: ts?.text !== undefined ? ts.text : fallbackText,
+      position: ts?.position ?? 0.5,
+      style: resolvedStyle,
+    };
+  }, [ts, fallbackText, resolvedStyle]);
+
+  const titlePositions = useMemo(() => {
+    if (!paths) return null;
+    const enabledExtra = paths.extraPaths.find((ep) => ep.flow.enabled);
+    const primaryCurve = connection.request.enabled
+      ? paths.reqPath.curve
+      : connection.bidirectional && connection.response.enabled
+      ? paths.resPath.curve
+      : enabledExtra
+      ? enabledExtra.computed.curve
+      : paths.reqPath.curve;
+    const t = clampNum(titleCfg.position, 0.08, 0.92);
+    const pt = primaryCurve.getPointAt(t);
+    const anchor: [number, number, number] = [pt.x, pt.y, pt.z];
+    const off = ts?.offset;
+    const labelPos: [number, number, number] = off
+      ? [anchor[0] + off[0], anchor[1] + off[1], anchor[2] + off[2]]
+      : [anchor[0], anchor[1] + 0.14, anchor[2]];
+    return { anchor, labelPos };
+  }, [paths, connection.request.enabled, connection.bidirectional, connection.response.enabled, titleCfg.position, ts?.offset]);
+
   if (!paths || !connection.enabled) return null;
 
   const { reqPath, resPath, extraPaths } = paths;
@@ -264,71 +325,128 @@ export const Connection3DRenderer: React.FC<Connection3DRendererProps> = ({
     resStartTangent.clone().normalize()
   );
 
+  const handlePointerDown = (e: ThreeEvent<PointerEvent>) => {
+    if (isHandBlocked || connectingFrom || e.button !== 0) return;
+    e.stopPropagation();
+    if (onSelectPathHit) {
+      onSelectPathHit(e, connection.id);
+    } else {
+      selectConnection(connection.id);
+    }
+  };
+
+  const handlePointerOver = (e: ThreeEvent<PointerEvent>) => {
+    if (isHandBlocked || connectingFrom) return;
+    e.stopPropagation();
+    setHoveredConnection(connection.id);
+    document.body.style.cursor = 'pointer';
+  };
+
+  const handlePointerOut = () => {
+    if (hoveredConnectionId === connection.id) {
+      setHoveredConnection(null);
+    }
+    document.body.style.cursor = 'auto';
+  };
+
+  const widthMult = isSelected ? 1.75 : isHovered ? 1.4 : isDimmed ? 0.75 : 1;
+  const opacityMult = isSelected ? 1 : isHovered ? 1 : isDimmed ? 0.25 : 1;
+
   return (
-    <group
-      onClick={(e) => {
-        e.stopPropagation();
-        selectConnection(connection.id);
-      }}
-    >
-      {/* Request Path Line */}
+    <group>
+      {/* Request Path Line + Wide Hit Tube */}
       {connection.request.enabled && (
         <>
+          <mesh
+            userData={{ connectionId: connection.id, isOverlayHelper: true }}
+            onPointerDown={handlePointerDown}
+            onDoubleClick={(e) => {
+              if (isHandBlocked || connectingFrom) return;
+              e.stopPropagation();
+              selectConnection(connection.id);
+              setRenamingTarget({ kind: 'path', id: connection.id, source: 'viewport' });
+            }}
+            onPointerOver={handlePointerOver}
+            onPointerOut={handlePointerOut}
+          >
+            <tubeGeometry args={[reqPath.curve, 36, hitRadius, 8, false]} />
+            <meshBasicMaterial transparent opacity={0} depthWrite={false} />
+          </mesh>
           <Line
             points={reqPath.points}
-            color={isSelected ? '#c084fc' : connection.request.pathColor}
-            lineWidth={Math.max(1.5, connection.thickness * 80)}
+            color={
+              isSelected
+                ? '#c084fc'
+                : isHovered
+                ? '#e9d5ff'
+                : connection.request.pathColor
+            }
+            lineWidth={Math.max(1.5, connection.thickness * 80 * widthMult)}
             dashed={connection.request.animationPreset === 'flowing_dashed'}
             dashSize={0.25}
             gapSize={0.14}
             transparent
-            opacity={connection.request.opacity}
+            opacity={Math.min(1, connection.request.opacity * opacityMult)}
           />
           {(connection.directionIndicator === 'forward' ||
             connection.directionIndicator === 'bidirectional') && (
             <mesh position={reqEndPos} quaternion={reqArrowQuat}>
-              <coneGeometry args={[0.08, 0.22, 10]} />
+              <coneGeometry args={[isSelected ? 0.1 : 0.08, 0.22, 10]} />
               <meshStandardMaterial
-                color={connection.request.pathColor}
-                emissive={connection.request.pathColor}
-                emissiveIntensity={0.6}
+                color={isSelected ? '#c084fc' : connection.request.pathColor}
+                emissive={isSelected ? '#c084fc' : connection.request.pathColor}
+                emissiveIntensity={isSelected || isHovered ? 1.1 : isDimmed ? 0.15 : 0.6}
+                transparent
+                opacity={opacityMult}
               />
             </mesh>
           )}
-          <FlowRunner
-            flow={connection.request}
-            curve={reqPath.curve}
-            showLabel={showLabels && (isSelected || Boolean(connection.request.payloadLabel))}
-            isSelected={isSelected}
-          />
+          <FlowRunner flow={connection.request} curve={reqPath.curve} dimmed={isDimmed} />
         </>
       )}
 
-      {/* Response Path Line */}
+      {/* Response Path Line + Wide Hit Tube */}
       {connection.bidirectional && connection.response.enabled && (
         <>
+          <mesh
+            userData={{ connectionId: connection.id, isOverlayHelper: true }}
+            onPointerDown={handlePointerDown}
+            onPointerOver={handlePointerOver}
+            onPointerOut={handlePointerOut}
+          >
+            <tubeGeometry args={[resPath.curve, 36, hitRadius, 8, false]} />
+            <meshBasicMaterial transparent opacity={0} depthWrite={false} />
+          </mesh>
           <Line
             points={resPath.points}
-            color={isSelected ? '#4ade80' : connection.response.pathColor}
-            lineWidth={Math.max(1.5, connection.thickness * 70)}
+            color={
+              isSelected
+                ? '#4ade80'
+                : isHovered
+                ? '#86efac'
+                : connection.response.pathColor
+            }
+            lineWidth={Math.max(1.5, connection.thickness * 70 * widthMult)}
             dashed={connection.response.animationPreset === 'flowing_dashed'}
             dashSize={0.22}
             gapSize={0.14}
             transparent
-            opacity={connection.response.opacity}
+            opacity={Math.min(1, connection.response.opacity * opacityMult)}
           />
           {(connection.directionIndicator === 'reverse' ||
             connection.directionIndicator === 'bidirectional') && (
             <mesh position={resStartPos} quaternion={resArrowQuat}>
-              <coneGeometry args={[0.075, 0.2, 10]} />
+              <coneGeometry args={[isSelected ? 0.095 : 0.075, 0.2, 10]} />
               <meshStandardMaterial
-                color={connection.response.pathColor}
-                emissive={connection.response.pathColor}
-                emissiveIntensity={0.6}
+                color={isSelected ? '#4ade80' : connection.response.pathColor}
+                emissive={isSelected ? '#4ade80' : connection.response.pathColor}
+                emissiveIntensity={isSelected || isHovered ? 1.1 : isDimmed ? 0.15 : 0.6}
+                transparent
+                opacity={opacityMult}
               />
             </mesh>
           )}
-          <FlowRunner flow={connection.response} curve={resPath.curve} showLabel={showLabels && isSelected} />
+          <FlowRunner flow={connection.response} curve={resPath.curve} dimmed={isDimmed} />
         </>
       )}
 
@@ -339,19 +457,125 @@ export const Connection3DRenderer: React.FC<Connection3DRendererProps> = ({
             <>
               <Line
                 points={computed.points}
-                color={flow.pathColor}
-                lineWidth={1.6}
+                color={isSelected ? '#c084fc' : flow.pathColor}
+                lineWidth={1.6 * widthMult}
                 dashed
                 dashSize={0.18}
                 gapSize={0.12}
                 transparent
-                opacity={flow.opacity * 0.85}
+                opacity={flow.opacity * 0.85 * opacityMult}
               />
-              <FlowRunner flow={flow} curve={computed.curve} showLabel={false} />
+              <FlowRunner flow={flow} curve={computed.curve} dimmed={isDimmed} />
             </>
           )}
         </React.Fragment>
       ))}
+
+      {/* Clickable, Draggable, Resizable, Double-Click Editable Path Title Badge */}
+      {(() => {
+        const hasAnyVisiblePath =
+          connection.request.enabled ||
+          (connection.bidirectional && connection.response.enabled) ||
+          extraPaths.some((ep) => ep.flow.enabled);
+        const modeAllowsPath =
+          labelMode === 'all' ||
+          (labelMode === 'selected' && (isSelected || isHovered));
+        const visibleHere =
+          hasAnyVisiblePath &&
+          (isEditingPathHere ||
+            (showLabels &&
+              modeAllowsPath &&
+              titleCfg.visible &&
+              Boolean(titleCfg.text)));
+        if (!visibleHere || !titlePositions) return null;
+        return (
+          <CanvasLabelBox
+            labelKey={`path:${connection.id}`}
+            kind="path"
+            text={titleCfg.text || ''}
+            editValue={titleCfg.text || ''}
+            style={titleCfg.style}
+            anchorWorld={titlePositions.anchor}
+            labelWorldPos={titlePositions.labelPos}
+            currentOffset={ts?.offset}
+            borderColor={
+              isSelected
+                ? '#c084fc'
+                : isHovered
+                ? '#e9d5ff'
+                : connection.request.packetColor
+            }
+            selected={isSelected}
+            hovered={isHovered}
+            editing={isEditingPathHere}
+            blocked={isHandBlocked || Boolean(connectingFrom)}
+            manuallyPositioned={Boolean(ts?.manuallyPositioned)}
+            hasMovedOffset={isVec3NonZero(ts?.offset)}
+            dimmed={isDimmed}
+            titleHint="Click to select path · Drag to move · Double-click to edit"
+            onSelect={() => {
+              if (isHandBlocked || connectingFrom) return;
+              selectConnection(connection.id);
+            }}
+            onStartEdit={() => {
+              if (isHandBlocked || connectingFrom) return;
+              selectConnection(connection.id);
+              setRenamingTarget({ kind: 'path', id: connection.id, source: 'viewport' });
+            }}
+            onCommitEdit={(nextVal) => {
+              renamePathTitle(connection.id, nextVal);
+              setRenamingTarget(null);
+            }}
+            onCancelEdit={() => setRenamingTarget(null)}
+            onHoverChange={(hov) => {
+              if (hov) {
+                if (!isHandBlocked) setHoveredConnection(connection.id);
+              } else {
+                if (hoveredConnectionId === connection.id) setHoveredConnection(null);
+              }
+            }}
+            onUpdateOffset={(nextOffset, recordHistory) => {
+              updateConnection(
+                connection.id,
+                {
+                  titleSettings: {
+                    visible: ts?.visible ?? true,
+                    text: titleCfg.text,
+                    position: titleCfg.position,
+                    style: titleCfg.style,
+                    size: titleCfg.style.size,
+                    color: titleCfg.style.color,
+                    bgOpacity: titleCfg.style.bgOpacity,
+                    offset: nextOffset,
+                    manuallyPositioned: true,
+                  },
+                },
+                recordHistory
+              );
+            }}
+            onUpdateWidth={(nextWidth, recordHistory) => {
+              const nextStyle = { ...titleCfg.style, boxWidth: nextWidth };
+              updateConnection(
+                connection.id,
+                {
+                  titleSettings: {
+                    visible: ts?.visible ?? true,
+                    text: titleCfg.text,
+                    position: titleCfg.position,
+                    offset: ts?.offset,
+                    manuallyPositioned: ts?.manuallyPositioned,
+                    style: nextStyle,
+                    size: nextStyle.size,
+                    color: nextStyle.color,
+                    bgOpacity: nextStyle.bgOpacity,
+                  },
+                },
+                recordHistory
+              );
+            }}
+          />
+        );
+      })()}
     </group>
   );
 };
