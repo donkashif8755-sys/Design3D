@@ -306,7 +306,6 @@ export const Canvas2DView: React.FC = () => {
 
   const activeScene = useWorkspaceStore((s) => s.getActiveScene());
   const activeProject = useWorkspaceStore((s) => s.getActiveProject());
-  const theme = useWorkspaceStore((s) => s.theme);
   const isPresenting = useWorkspaceStore((s) => s.isPresenting);
   const transformMode = useWorkspaceStore((s) => s.transformMode);
   const setTransformMode = useWorkspaceStore((s) => s.setTransformMode);

@@ -8,7 +8,6 @@ import { RightInspector } from './inspector/RightInspector';
 import { ComponentInspector } from './inspector/ComponentInspector';
 import { ConnectionInspector } from './inspector/ConnectionInspector';
 import { TopToolbar } from './layout/TopToolbar';
-import { Canvas2DView } from './scene/Canvas2DView';
 import { CommandSearchModal } from './layout/CommandSearchModal';
 import { AnimationTimeline } from './timeline/AnimationTimeline';
 import { ErrorBoundary } from './common/ErrorBoundary';
