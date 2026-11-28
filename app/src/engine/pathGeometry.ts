@@ -379,3 +379,45 @@ export function getOrderedSceneTrackRefs(scene: WorkspaceScene): OrderedTrackRef
     })
     .map((entry) => entry.item);
 }
+
+export interface CandidatePortMatch {
+  nodeId: string;
+  portId: string;
+  worldPos: THREE.Vector3;
+  distance: number;
+}
+
+/**
+ * Finds the closest visible port on any candidate node (excluding `excludeNodeId`)
+ * within `maxDistance` so dragging an arrow endpoint or wire magnetically snaps and highlights targets.
+ */
+export function findNearestCandidatePort(
+  nodes: SceneNode[],
+  targetPoint: { x: number; y?: number; z: number },
+  excludeNodeId: string | null,
+  maxDistance = 0.95,
+  opts: { planarXZ?: boolean } = {}
+): CandidatePortMatch | null {
+  let best: CandidatePortMatch | null = null;
+  const planarXZ = opts.planarXZ ?? true;
+  const ty = targetPoint.y ?? 0;
+
+  for (const node of nodes) {
+    if (node.visible === false || node.id === excludeNodeId) continue;
+    for (const port of node.ports) {
+      const wp = getPortWorldPosition(node, port.id);
+      const dist = planarXZ
+        ? Math.hypot(wp.x - targetPoint.x, wp.z - targetPoint.z)
+        : Math.hypot(wp.x - targetPoint.x, wp.y - ty, wp.z - targetPoint.z);
+      if (dist <= maxDistance && (!best || dist < best.distance)) {
+        best = {
+          nodeId: node.id,
+          portId: port.id,
+          worldPos: wp,
+          distance: dist,
+        };
+      }
+    }
+  }
+  return best;
+}

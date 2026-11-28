@@ -170,14 +170,14 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
 
   return (
     <header
-      className="h-[54px] lg:h-[47px] w-full flex items-center justify-between gap-1 px-2.5 lg:px-3 2xl:px-4 border-b relative z-40 flex-shrink-0"
+      className="h-[54px] lg:h-[47px] w-full max-w-full flex items-center justify-between gap-1.5 px-2.5 lg:px-3 border-b relative z-40 flex-shrink-0 overflow-x-clip"
       style={{
         background: 'var(--bg-header)',
         borderColor: 'var(--border-subtle)',
       }}
     >
       {/* Left: Mobile Drawer Button + Brand + Project & Scene Dropdowns */}
-      <div ref={menusRef} className="flex items-center gap-1.5 min-w-0 flex-shrink-0">
+      <div ref={menusRef} className="flex items-center gap-1.5 min-w-0 flex-shrink">
         <button
           onClick={onToggleMobileLibrary}
           className="lg:hidden p-1.5 rounded-[7px]"
@@ -463,8 +463,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         </div>
       </div>
 
-      {/* Center: Tool Mode Pills */}
-      <nav className="hidden xl:flex items-center gap-0.5 2xl:gap-1 flex-shrink-0">
+      {/* Center: Tool Mode Pills (compact icons across standard desktop widths so all right controls fit at 100% scale) */}
+      <nav className="hidden xl:flex items-center gap-0.5 flex-shrink-0">
         {toolButtons.map((tb) => {
           const active = transformMode === tb.mode;
           return (
@@ -472,7 +472,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               key={tb.mode}
               onClick={() => setTransformMode(tb.mode)}
               title={`${tb.label} (${tb.keyHint})`}
-              className="flex items-center gap-1 px-1 2xl:px-1.5 py-1 rounded-[8px] text-[11px] font-semibold transition-all whitespace-nowrap"
+              aria-label={tb.label}
+              className="flex items-center gap-1 px-1.5 min-[1900px]:px-2 py-1 rounded-[7px] text-[11px] font-semibold transition-all whitespace-nowrap"
               style={{
                 background: active ? 'var(--bg-pill-active)' : 'transparent',
                 border: active ? '1px solid var(--border-strong)' : '1px solid transparent',
@@ -481,18 +482,19 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               }}
             >
               {tb.icon}
-              <span className="hidden 2xl:inline">{tb.label}</span>
+              <span className="hidden min-[1900px]:inline">{tb.label}</span>
             </button>
           );
         })}
 
-        <div className="w-[1px] h-5 mx-0.5 2xl:mx-1" style={{ background: 'var(--border-subtle)' }} />
+        <div className="w-[1px] h-5 mx-0.5" style={{ background: 'var(--border-subtle)' }} />
 
         <button
           onClick={undo}
           disabled={past.length === 0}
-          className="p-1 2xl:p-1.5 rounded-[7px] disabled:opacity-35"
+          className="p-1.5 rounded-[7px] disabled:opacity-35"
           title="Undo (Ctrl+Z)"
+          aria-label="Undo"
           style={{ background: 'var(--bg-pill)', border: '1px solid var(--border-subtle)' }}
         >
           <Undo2 size={13} />
@@ -500,8 +502,9 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         <button
           onClick={redo}
           disabled={future.length === 0}
-          className="p-1 2xl:p-1.5 rounded-[7px] disabled:opacity-35"
+          className="p-1.5 rounded-[7px] disabled:opacity-35"
           title="Redo (Ctrl+Y)"
+          aria-label="Redo"
           style={{ background: 'var(--bg-pill)', border: '1px solid var(--border-subtle)' }}
         >
           <Redo2 size={13} />
@@ -510,11 +513,13 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         {selectedNodeIds.length >= 2 && (
           <button
             onClick={groupSelection}
-            className="flex items-center gap-1 px-2 py-1 rounded-[7px] text-[11.5px] font-bold"
+            className="flex items-center gap-1 px-1.5 min-[1900px]:px-2 py-1 rounded-[7px] text-[11px] font-bold"
             style={{ background: 'var(--bg-accent-soft)', color: 'var(--accent-secondary)' }}
-            title="Group Selected"
+            title="Group Selected (Ctrl+G)"
+            aria-label="Group Selected"
           >
-            <Group size={12} /> Group
+            <Group size={12} />
+            <span className="hidden min-[1600px]:inline">Group</span>
           </button>
         )}
         {selectedNodeIds.length >= 1 && (
@@ -522,7 +527,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             onClick={ungroupSelection}
             className="p-1.5 rounded-[7px]"
             style={{ background: 'var(--bg-pill)', border: '1px solid var(--border-subtle)' }}
-            title="Ungroup"
+            title="Ungroup (Ctrl+Shift+G)"
+            aria-label="Ungroup"
           >
             <Ungroup size={12} />
           </button>
@@ -530,7 +536,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
       </nav>
 
       {/* Right: 3D/2D Converter + Search + Camera + Save/Import/Export + Theme + Present */}
-      <div className="flex items-center gap-0.5 2xl:gap-1 flex-shrink-0">
+      <div className="flex items-center gap-1 flex-shrink-0">
         {/* 3D ⇄ 2D Flow Converter */}
         <div
           role="group"
@@ -675,7 +681,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           onChange={(e) =>
             updateSceneSettings({ labelDisplayMode: e.target.value as LabelDisplayMode }, true)
           }
-          className="hidden md:block max-w-[82px] 2xl:max-w-none px-1 2xl:px-1.5 py-1 rounded-[8px] text-[11px] font-semibold"
+          className="hidden md:block max-w-[84px] min-[1440px]:max-w-[98px] px-1.5 py-1 rounded-[8px] text-[11px] font-semibold"
           style={{
             background: 'var(--bg-pill)',
             border: '1px solid var(--border-subtle)',
@@ -692,7 +698,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
 
         <button
           onClick={() => autoArrangeLabels()}
-          className="hidden md:flex items-center gap-1 p-1 2xl:px-1.5 2xl:py-1 rounded-[8px] text-[11px] font-bold"
+          className="hidden md:flex items-center gap-1 p-1.5 min-[1440px]:px-2 min-[1440px]:py-1 rounded-[8px] text-[11px] font-bold whitespace-nowrap"
           style={{
             background: 'var(--bg-accent-soft)',
             border: '1px solid var(--border-accent)',
@@ -702,7 +708,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           aria-label="Auto arrange labels"
         >
           <Sparkles size={12} />
-          <span className="hidden 2xl:inline">Arrange</span>
+          <span className="hidden min-[1440px]:inline">Arrange</span>
         </button>
 
         {/* Camera Preset Quick Select (hidden in 2D mode) */}

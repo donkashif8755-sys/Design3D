@@ -15,6 +15,7 @@ import {
   applyEasing,
   evaluateFlowPacketFrame,
   findClosestPortId,
+  findNearestCandidatePort,
   getEffectiveFlowDelay,
   getPortWorldPosition,
 } from '../../engine/pathGeometry';
@@ -321,6 +322,7 @@ export const Canvas2DView: React.FC = () => {
   const [isPanning, setIsPanning] = useState(false);
   const [altHeld, setAltHeld] = useState(false);
   const [cursorWorld, setCursorWorld] = useState<[number, number] | null>(null);
+  const [isPortDragging, setIsPortDragging] = useState(false);
   const rightDownRef = useRef<{ x: number; y: number; nodeId?: string } | null>(null);
   const lastHandledCmdNonceRef = useRef(0);
   const initialFitDoneRef = useRef(false);
@@ -332,6 +334,7 @@ export const Canvas2DView: React.FC = () => {
   const setTransformMode = useWorkspaceStore((s) => s.setTransformMode);
   const isSpaceHandActive = useWorkspaceStore((s) => s.isSpaceHandActive);
   const selectedNodeIds = useWorkspaceStore((s) => s.selectedNodeIds);
+  const hoveredNodeId = useWorkspaceStore((s) => s.hoveredNodeId);
   const selectedConnectionId = useWorkspaceStore((s) => s.selectedConnectionId);
   const hoveredConnectionId = useWorkspaceStore((s) => s.hoveredConnectionId);
   const setHoveredNode = useWorkspaceStore((s) => s.setHoveredNode);
@@ -354,6 +357,12 @@ export const Canvas2DView: React.FC = () => {
   const startConnecting = useWorkspaceStore((s) => s.startConnecting);
   const cancelConnecting = useWorkspaceStore((s) => s.cancelConnecting);
   const completeConnection = useWorkspaceStore((s) => s.completeConnection);
+  const reconnectingEndpoint = useWorkspaceStore((s) => s.reconnectingEndpoint);
+  const startReconnectingEndpoint = useWorkspaceStore((s) => s.startReconnectingEndpoint);
+  const cancelReconnectingEndpoint = useWorkspaceStore((s) => s.cancelReconnectingEndpoint);
+  const completeReconnectingEndpoint = useWorkspaceStore((s) => s.completeReconnectingEndpoint);
+  const hoveredSnapTarget = useWorkspaceStore((s) => s.hoveredSnapTarget);
+  const setHoveredSnapTarget = useWorkspaceStore((s) => s.setHoveredSnapTarget);
   const setContextMenu = useWorkspaceStore((s) => s.setContextMenu);
   const loadAuthFlowTemplate = useWorkspaceStore((s) => s.loadAuthFlowTemplate);
   const cameraCommand = useWorkspaceStore((s) => s.cameraCommand);
@@ -476,6 +485,150 @@ export const Canvas2DView: React.FC = () => {
     if (!rect) return [0, 0];
     return [clientX - rect.left, clientY - rect.top];
   };
+
+  const findSnapIn2D = useCallback(
+    (clientX: number, clientY: number, excludeNodeId: string) => {
+      const rect = containerRef.current?.getBoundingClientRect();
+      const lx = rect ? clientX - rect.left : clientX;
+      const ly = rect ? clientY - rect.top : clientY;
+      const [wx, wz] = toWorld(lx, ly);
+      const st = useWorkspaceStore.getState();
+      const maxWorldDist = Math.max(0.75, 28 / view.pxPerMeter);
+      const match = findNearestCandidatePort(
+        st.getActiveScene().nodes,
+        { x: wx, y: 0.4, z: wz },
+        excludeNodeId,
+        maxWorldDist,
+        { planarXZ: true }
+      );
+      return { lx, ly, match };
+    },
+    [toWorld, view.pxPerMeter]
+  );
+
+  const handleStart2DPortDrag = useCallback(
+    (sourceNodeId: string, sourcePortId: string, startX: number, startY: number) => {
+      const scene0 = useWorkspaceStore.getState().getActiveScene();
+      const srcNode = scene0.nodes.find((n) => n.id === sourceNodeId);
+      if (srcNode) {
+        const pt = getPortWorldPosition(srcNode, sourcePortId);
+        setCursorWorld(toScreen(pt.x, pt.z));
+      }
+      setIsPortDragging(true);
+      let maxMoved = 0;
+
+      const onMove = (ev: PointerEvent) => {
+        maxMoved = Math.max(maxMoved, Math.hypot(ev.clientX - startX, ev.clientY - startY));
+        if (maxMoved <= 6) return;
+        const { lx, ly, match } = findSnapIn2D(ev.clientX, ev.clientY, sourceNodeId);
+        if (match) {
+          setHoveredSnapTarget({ nodeId: match.nodeId, portId: match.portId });
+          setCursorWorld(toScreen(match.worldPos.x, match.worldPos.z));
+        } else {
+          setHoveredSnapTarget(null);
+          setCursorWorld([lx, ly]);
+        }
+      };
+
+      const cleanup = () => {
+        setIsPortDragging(false);
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onCancel);
+      };
+
+      const onUp = (ev: PointerEvent) => {
+        cleanup();
+        if (maxMoved > 6) {
+          const { match } = findSnapIn2D(ev.clientX, ev.clientY, sourceNodeId);
+          const target = match ?? useWorkspaceStore.getState().hoveredSnapTarget;
+          if (target) {
+            completeConnection(target.nodeId, target.portId);
+          } else {
+            cancelConnecting();
+          }
+          setCursorWorld(null);
+        }
+      };
+
+      const onCancel = () => {
+        cleanup();
+        cancelConnecting();
+        setCursorWorld(null);
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onCancel);
+    },
+    [cancelConnecting, completeConnection, findSnapIn2D, setHoveredSnapTarget, toScreen]
+  );
+
+  useEffect(() => {
+    if (!reconnectingEndpoint) return;
+    const scene0 = useWorkspaceStore.getState().getActiveScene();
+    const conn0 = scene0.connections.find((c) => c.id === reconnectingEndpoint.connectionId);
+    if (conn0) {
+      const movingNodeId =
+        reconnectingEndpoint.endpoint === 'source' ? conn0.sourceId : conn0.targetId;
+      const movingPortId =
+        reconnectingEndpoint.endpoint === 'source' ? conn0.sourcePortId : conn0.targetPortId;
+      const movingNode = scene0.nodes.find((n) => n.id === movingNodeId);
+      if (movingNode) {
+        const pt = getPortWorldPosition(movingNode, movingPortId);
+        setCursorWorld(toScreen(pt.x, pt.z));
+      }
+    }
+
+    let sawMove = false;
+    const onMove = (ev: PointerEvent) => {
+      sawMove = true;
+      const { lx, ly, match } = findSnapIn2D(
+        ev.clientX,
+        ev.clientY,
+        reconnectingEndpoint.fixedNodeId
+      );
+      if (match) {
+        setHoveredSnapTarget({ nodeId: match.nodeId, portId: match.portId });
+        setCursorWorld(toScreen(match.worldPos.x, match.worldPos.z));
+      } else {
+        setHoveredSnapTarget(null);
+        setCursorWorld([lx, ly]);
+      }
+    };
+
+    const onUp = (ev: PointerEvent) => {
+      const { match } = findSnapIn2D(ev.clientX, ev.clientY, reconnectingEndpoint.fixedNodeId);
+      const target = match ?? useWorkspaceStore.getState().hoveredSnapTarget;
+      if (target && sawMove) {
+        completeReconnectingEndpoint(target.nodeId, target.portId);
+      } else {
+        cancelReconnectingEndpoint();
+      }
+      setCursorWorld(null);
+    };
+
+    const onCancel = () => {
+      cancelReconnectingEndpoint();
+      setCursorWorld(null);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+    };
+  }, [
+    reconnectingEndpoint,
+    cancelReconnectingEndpoint,
+    completeReconnectingEndpoint,
+    findSnapIn2D,
+    setHoveredSnapTarget,
+    toScreen,
+  ]);
 
   // Precompute all 2D connection SVG curves & packet tracks
   const connectionData = useMemo(() => {
@@ -728,8 +881,12 @@ export const Canvas2DView: React.FC = () => {
     if (transformMode === 'connect') {
       const pt = new THREE.Vector3(wx, 0, wz);
       const pid = findClosestPortId(node, pt);
-      if (!connectingFrom) startConnecting(node.id, pid);
-      else if (connectingFrom.nodeId !== node.id) completeConnection(node.id, pid);
+      if (!connectingFrom) {
+        startConnecting(node.id, pid);
+        handleStart2DPortDrag(node.id, pid, e.clientX, e.clientY);
+      } else if (connectingFrom.nodeId !== node.id) {
+        completeConnection(node.id, pid);
+      }
       return;
     }
 
@@ -920,7 +1077,9 @@ export const Canvas2DView: React.FC = () => {
   const gridOffsetY = (((viewportSize.h / 2 - view.cz * view.pxPerMeter) % gridMinorPx) + gridMinorPx) % gridMinorPx;
   const [originX, originY] = toScreen(0, 0);
 
-  const cursorStyle = isPresenting || isHandMode
+  const cursorStyle = reconnectingEndpoint || isPortDragging
+    ? 'grabbing'
+    : isPresenting || isHandMode
     ? isPanning
       ? 'grabbing'
       : 'grab'
@@ -937,6 +1096,14 @@ export const Canvas2DView: React.FC = () => {
     const pt = getPortWorldPosition(src, connectingFrom.portId);
     return toScreen(pt.x, pt.z);
   }, [activeScene.nodes, connectingFrom, toScreen]);
+
+  const reconnectingFixedScreen = useMemo(() => {
+    if (!reconnectingEndpoint) return null;
+    const fixedNode = activeScene.nodes.find((n) => n.id === reconnectingEndpoint.fixedNodeId);
+    if (!fixedNode) return null;
+    const pt = getPortWorldPosition(fixedNode, reconnectingEndpoint.fixedPortId);
+    return toScreen(pt.x, pt.z);
+  }, [activeScene.nodes, reconnectingEndpoint, toScreen]);
 
   return (
     <div
@@ -963,9 +1130,15 @@ export const Canvas2DView: React.FC = () => {
         });
       }}
       onPointerMove={(e) => {
-        if (connectingFrom) {
-          const [lx, ly] = clientToLocal(e.clientX, e.clientY);
-          setCursorWorld([lx, ly]);
+        if (connectingFrom && !isPortDragging) {
+          const { lx, ly, match } = findSnapIn2D(e.clientX, e.clientY, connectingFrom.nodeId);
+          if (match) {
+            setHoveredSnapTarget({ nodeId: match.nodeId, portId: match.portId });
+            setCursorWorld(toScreen(match.worldPos.x, match.worldPos.z));
+          } else {
+            setHoveredSnapTarget(null);
+            setCursorWorld([lx, ly]);
+          }
         }
       }}
       onPointerDown={handleBackgroundPointerDown}
@@ -1041,10 +1214,11 @@ export const Canvas2DView: React.FC = () => {
         {/* Connection Curves & Hit Paths */}
         <g className="pointer-events-auto">
           {connectionData.items.map(({ conn, reqPath, resPath, isSelected, isDimmed }) => {
+            const isReconnectingThis = reconnectingEndpoint?.connectionId === conn.id;
             const strokeColor = isSelected ? '#c084fc' : conn.request.flowColor;
             const resStrokeColor = isSelected ? '#4ade80' : conn.response.pathColor;
             const strokeW = Math.max(1.8, conn.thickness * view.pxPerMeter * 1.45) + (isSelected ? 1.2 : 0);
-            const op = isDimmed ? 0.28 : 0.92;
+            const op = isReconnectingThis ? 0.16 : isDimmed ? 0.28 : 0.92;
             const [endX, endY] = reqPath.sample(0.97);
             const [resStartX, resStartY] = resPath.sample(0.03);
             return (
@@ -1129,18 +1303,6 @@ export const Canvas2DView: React.FC = () => {
         </g>
 
         <Canvas2DPacketDriver tracks={connectionData.tracks} dimmedMap={connectionData.dimmedMap} />
-
-        {connectingStart && cursorWorld && (
-          <line
-            x1={connectingStart[0]}
-            y1={connectingStart[1]}
-            x2={cursorWorld[0]}
-            y2={cursorWorld[1]}
-            stroke="#c084fc"
-            strokeWidth="2"
-            strokeDasharray="6 4"
-          />
-        )}
       </svg>
 
       {/* Path Title Badges in 2D */}
@@ -1330,31 +1492,76 @@ export const Canvas2DView: React.FC = () => {
 
             {/* Interactive 2D Port Anchors */}
             {!isPresenting &&
-              (isSel || transformMode === 'connect' || connectingFrom !== null) &&
+              (isSel ||
+                hoveredNodeId === node.id ||
+                transformMode === 'connect' ||
+                connectingFrom !== null ||
+                reconnectingEndpoint !== null) &&
               node.ports.map((port) => {
+                const isOriginPort =
+                  (connectingFrom?.nodeId === node.id && connectingFrom?.portId === port.id) ||
+                  (reconnectingEndpoint?.fixedNodeId === node.id &&
+                    reconnectingEndpoint?.fixedPortId === port.id);
+                const isBlockedSelfPort =
+                  (connectingFrom !== null && connectingFrom.nodeId === node.id && !isOriginPort) ||
+                  (reconnectingEndpoint !== null &&
+                    reconnectingEndpoint.fixedNodeId === node.id &&
+                    !isOriginPort);
+                if (isBlockedSelfPort) return null;
+
                 const pw = getPortWorldPosition(node, port.id);
                 const [psx, psy] = toScreen(pw.x, pw.z);
                 const relLeft = w / 2 + (psx - sx);
                 const relTop = h / 2 + (psy - sy);
-                const isSource =
-                  connectingFrom?.nodeId === node.id && connectingFrom?.portId === port.id;
+                const activeOriginId =
+                  connectingFrom?.nodeId ?? reconnectingEndpoint?.fixedNodeId ?? null;
+                const isCandidate = activeOriginId !== null && activeOriginId !== node.id;
+                const isSnapped =
+                  hoveredSnapTarget?.nodeId === node.id && hoveredSnapTarget?.portId === port.id;
                 return (
                   <button
                     key={port.id}
                     type="button"
+                    data-port-2d={`${node.id}:${port.id}`}
+                    data-snapped={isSnapped ? 'true' : undefined}
                     title={`${node.name} · ${port.label}`}
                     onPointerDown={(e) => {
                       e.stopPropagation();
-                      if (!connectingFrom) startConnecting(node.id, port.id);
-                      else if (connectingFrom.nodeId !== node.id) completeConnection(node.id, port.id);
-                      else cancelConnecting();
+                      if (reconnectingEndpoint) {
+                        if (reconnectingEndpoint.fixedNodeId !== node.id) {
+                          completeReconnectingEndpoint(node.id, port.id);
+                        }
+                        return;
+                      }
+                      if (!connectingFrom) {
+                        startConnecting(node.id, port.id);
+                        handleStart2DPortDrag(node.id, port.id, e.clientX, e.clientY);
+                      } else if (connectingFrom.nodeId !== node.id) {
+                        completeConnection(node.id, port.id);
+                      } else if (connectingFrom.portId === port.id) {
+                        cancelConnecting();
+                      } else {
+                        startConnecting(node.id, port.id);
+                        handleStart2DPortDrag(node.id, port.id, e.clientX, e.clientY);
+                      }
                     }}
-                    className="absolute -translate-x-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full hover:scale-125 transition-transform"
+                    className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full transition-transform ${
+                      isSnapped
+                        ? 'w-3.5 h-3.5 scale-125 ring-2 ring-emerald-300'
+                        : isCandidate
+                        ? 'w-3 h-3 hover:scale-125'
+                        : 'w-2.5 h-2.5 hover:scale-125'
+                    }`}
                     style={{
                       left: relLeft,
                       top: relTop,
-                      background: isSource ? '#c084fc' : '#38bdf8',
+                      background: isOriginPort
+                        ? '#c084fc'
+                        : isSnapped
+                        ? '#4ade80'
+                        : '#38bdf8',
                       border: '1.5px solid #090807',
+                      boxShadow: isSnapped ? '0 0 8px #4ade80' : undefined,
                     }}
                   />
                 );
@@ -1395,6 +1602,161 @@ export const Canvas2DView: React.FC = () => {
         );
       })}
 
+      {/* Elevated SVG Layer for Arrow Endpoint Drag Handles & Live Wire Preview */}
+      {!isPresenting && (
+        <svg
+          className="pointer-events-none absolute inset-0 w-full h-full z-[15]"
+          width={viewportSize.w}
+          height={viewportSize.h}
+        >
+          {!isHandMode &&
+            !connectingFrom &&
+            !reconnectingEndpoint &&
+            connectionData.items.map(({ conn, reqPath, resPath, isSelected }) => {
+              const isHovered = hoveredConnectionId === conn.id;
+              const primaryPath =
+                conn.request.enabled || !(conn.bidirectional && conn.response.enabled)
+                  ? reqPath
+                  : resPath;
+              const [p0x, p0y] = primaryPath.sample(0);
+              const [p1x, p1y] = primaryPath.sample(1);
+              const chordPx = Math.hypot(p1x - p0x, p1y - p0y);
+              const epInsetT = Math.min(0.24, Math.max(0.05, 13 / Math.max(24, chordPx)));
+              const [startEpX, startEpY] = primaryPath.sample(epInsetT);
+              const [endEpX, endEpY] = primaryPath.sample(1 - epInsetT);
+              const showResponseHits =
+                conn.request.enabled && conn.bidirectional && conn.response.enabled;
+              const [resStartEpX, resStartEpY] = resPath.sample(epInsetT);
+              const [resEndEpX, resEndEpY] = resPath.sample(1 - epInsetT);
+              return (
+                <g key={`ep_group_${conn.id}`} className="pointer-events-auto">
+                  {showResponseHits &&
+                    (
+                      [
+                        { key: 'source' as const, x: resStartEpX, y: resStartEpY },
+                        { key: 'target' as const, x: resEndEpX, y: resEndEpY },
+                      ] as const
+                    ).map((rep) => (
+                      <circle
+                        key={`res_ep_${rep.key}`}
+                        data-response-endpoint-handle={`${conn.id}:${rep.key}`}
+                        cx={rep.x}
+                        cy={rep.y}
+                        r={9}
+                        fill="transparent"
+                        style={{ cursor: 'grab' }}
+                        onPointerEnter={() => setHoveredConnection(conn.id)}
+                        onPointerLeave={() => {
+                          if (hoveredConnectionId === conn.id) setHoveredConnection(null);
+                        }}
+                        onPointerDown={(e) => {
+                          if (e.button !== 0) return;
+                          e.stopPropagation();
+                          selectConnection(conn.id);
+                          startReconnectingEndpoint(conn.id, rep.key);
+                        }}
+                      />
+                    ))}
+                  {(
+                    [
+                      {
+                        key: 'source' as const,
+                        x: startEpX,
+                        y: startEpY,
+                        color: '#a78bfa',
+                        label: `Drag start of ${conn.label}`,
+                      },
+                      {
+                        key: 'target' as const,
+                        x: endEpX,
+                        y: endEpY,
+                        color: '#4ade80',
+                        label: `Drag end of ${conn.label}`,
+                      },
+                    ]
+                  ).map((ep) => (
+                    <g
+                      key={ep.key}
+                      data-endpoint-handle={`${conn.id}:${ep.key}`}
+                      role="button"
+                      aria-label={ep.label}
+                      style={{ cursor: 'grab' }}
+                      onPointerEnter={() => setHoveredConnection(conn.id)}
+                      onPointerLeave={() => {
+                        if (hoveredConnectionId === conn.id) setHoveredConnection(null);
+                      }}
+                      onPointerDown={(e) => {
+                        if (e.button !== 0) return;
+                        e.stopPropagation();
+                        selectConnection(conn.id);
+                        startReconnectingEndpoint(conn.id, ep.key);
+                      }}
+                    >
+                      <circle cx={ep.x} cy={ep.y} r={9} fill="transparent" />
+                      <circle
+                        cx={ep.x}
+                        cy={ep.y}
+                        r={isSelected || isHovered ? 5.5 : 4}
+                        fill={ep.color}
+                        stroke="#090807"
+                        strokeWidth="1.5"
+                        opacity={isSelected || isHovered ? 0.96 : 0}
+                      />
+                    </g>
+                  ))}
+                </g>
+              );
+            })}
+
+          {(() => {
+            const originPt = connectingFrom
+              ? connectingStart
+              : reconnectingEndpoint
+              ? reconnectingFixedScreen
+              : null;
+            if (!originPt || !cursorWorld) return null;
+            const snapped = Boolean(hoveredSnapTarget);
+            const pointTowardFixed = reconnectingEndpoint?.endpoint === 'source';
+            const p1x = pointTowardFixed ? cursorWorld[0] : originPt[0];
+            const p1y = pointTowardFixed ? cursorWorld[1] : originPt[1];
+            const p2x = pointTowardFixed ? originPt[0] : cursorWorld[0];
+            const p2y = pointTowardFixed ? originPt[1] : cursorWorld[1];
+            const dx = p2x - p1x;
+            const dy = p2y - p1y;
+            const len = Math.max(1, Math.hypot(dx, dy));
+            const nx = -dy / len;
+            const ny = dx / len;
+            const bend = Math.min(48, len * 0.2);
+            const ctrlX = (p1x + p2x) / 2 + nx * bend;
+            const ctrlY = (p1y + p2y) / 2 + ny * bend;
+            const color = snapped ? '#4ade80' : '#c084fc';
+            const [ntx, nty] = normalize2DVec(p2x - ctrlX, p2y - ctrlY);
+            return (
+              <g className="pointer-events-none">
+                <path
+                  d={`M ${p1x.toFixed(1)} ${p1y.toFixed(1)} Q ${ctrlX.toFixed(1)} ${ctrlY.toFixed(1)} ${p2x.toFixed(1)} ${p2y.toFixed(1)}`}
+                  fill="none"
+                  stroke={color}
+                  strokeWidth={snapped ? 2.8 : 2}
+                  strokeDasharray={snapped ? undefined : '6 4'}
+                />
+                <ArrowHead2D x={p2x} y={p2y} tx={ntx} ty={nty} color={color} opacity={0.95} />
+                {snapped && (
+                  <circle
+                    cx={cursorWorld[0]}
+                    cy={cursorWorld[1]}
+                    r={10}
+                    fill="none"
+                    stroke="#4ade80"
+                    strokeWidth="2"
+                  />
+                )}
+              </g>
+            );
+          })()}
+        </svg>
+      )}
+
       {/* 2D Marquee Box */}
       {marqueeBox && (
         <div
@@ -1411,11 +1773,11 @@ export const Canvas2DView: React.FC = () => {
       )}
 
       {/* Mode Banners */}
-      {transformMode === 'text_2d' && !isPresenting && !connectingFrom && (
+      {transformMode === 'text_2d' && !isPresenting && !connectingFrom && !reconnectingEndpoint && (
         <div
           role="status"
           aria-label="2D Text placement mode"
-          className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-1.5 rounded-full text-[11.5px] font-semibold"
+          className="absolute bottom-10 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-1.5 rounded-full text-[11.5px] font-semibold whitespace-nowrap"
           style={{
             background: 'var(--bg-card)',
             border: '1.5px solid var(--accent-primary)',
@@ -1437,7 +1799,7 @@ export const Canvas2DView: React.FC = () => {
 
       {connectingFrom && !isPresenting && (
         <div
-          className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-1.5 rounded-full text-[11.5px] font-semibold"
+          className="absolute bottom-10 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-1.5 rounded-full text-[11.5px] font-semibold whitespace-nowrap"
           style={{
             background: 'var(--bg-card)',
             border: '1.5px solid var(--accent-primary)',
@@ -1446,9 +1808,31 @@ export const Canvas2DView: React.FC = () => {
           }}
         >
           <span className="w-2 h-2 rounded-full bg-purple-400 animate-pulse" />
-          Click any destination node or port to connect in 2D
+          Drag or click any destination component point to connect in 2D
           <button
             onClick={cancelConnecting}
+            className="ml-1 px-1.5 py-0.5 rounded text-[10.5px] font-bold"
+            style={{ background: 'var(--bg-pill)', border: '1px solid var(--border-subtle)' }}
+          >
+            ESC
+          </button>
+        </div>
+      )}
+
+      {reconnectingEndpoint && !isPresenting && (
+        <div
+          className="absolute bottom-10 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-1.5 rounded-full text-[11.5px] font-semibold whitespace-nowrap"
+          style={{
+            background: 'var(--bg-card)',
+            border: '1.5px solid #4ade80',
+            boxShadow: 'var(--shadow-tactile)',
+            color: 'var(--text-primary)',
+          }}
+        >
+          <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+          Drop endpoint onto any highlighted 2D component point to reconnect
+          <button
+            onClick={cancelReconnectingEndpoint}
             className="ml-1 px-1.5 py-0.5 rounded text-[10.5px] font-bold"
             style={{ background: 'var(--bg-pill)', border: '1px solid var(--border-subtle)' }}
           >

@@ -861,8 +861,15 @@ export interface WorkspaceStoreState {
   cameraTrigger: number;
   cameraCommand: CameraCommand | null;
 
-  // Interactive connection drawing
+  // Interactive connection drawing & endpoint reconnecting
   connectingFrom: { nodeId: string; portId: string } | null;
+  reconnectingEndpoint: {
+    connectionId: string;
+    endpoint: 'source' | 'target';
+    fixedNodeId: string;
+    fixedPortId: string;
+  } | null;
+  hoveredSnapTarget: { nodeId: string; portId: string } | null;
 
   // Global animation engine
   playbackState: 'playing' | 'paused' | 'stopped';
@@ -1038,6 +1045,10 @@ export interface WorkspaceStoreState {
   startConnecting: (nodeId: string, portId: string) => void;
   cancelConnecting: () => void;
   completeConnection: (targetNodeId: string, targetPortId: string) => WorkspaceConnection | null;
+  startReconnectingEndpoint: (connectionId: string, endpoint: 'source' | 'target') => void;
+  cancelReconnectingEndpoint: () => void;
+  completeReconnectingEndpoint: (targetNodeId: string, targetPortId: string) => boolean;
+  setHoveredSnapTarget: (target: { nodeId: string; portId: string } | null) => void;
   updateConnection: (
     connectionId: string,
     patch: Partial<WorkspaceConnection>,
@@ -1107,6 +1118,13 @@ const TRANSIENT_RESET = {
   hoveredConnectionId: null as string | null,
   lastSelectedLayerId: null as string | null,
   connectingFrom: null as { nodeId: string; portId: string } | null,
+  reconnectingEndpoint: null as {
+    connectionId: string;
+    endpoint: 'source' | 'target';
+    fixedNodeId: string;
+    fixedPortId: string;
+  } | null,
+  hoveredSnapTarget: null as { nodeId: string; portId: string } | null,
   renamingTarget: null as RenamingTarget | null,
   isEditingText: false,
 };
@@ -1229,6 +1247,8 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
     cameraTrigger: 0,
     cameraCommand: null,
     connectingFrom: null,
+    reconnectingEndpoint: null,
+    hoveredSnapTarget: null,
     playbackState: 'playing',
     currentTime: 0,
     totalElapsedTime: 0,
@@ -2813,6 +2833,8 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
       set({
         transformMode: mode,
         connectingFrom: null,
+        reconnectingEndpoint: null,
+        hoveredSnapTarget: null,
         isSpaceHandActive: false,
         previousTransformMode: null,
       }),
@@ -2957,11 +2979,13 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
     startConnecting: (nodeId, portId) => {
       set({
         connectingFrom: { nodeId, portId },
+        reconnectingEndpoint: null,
+        hoveredSnapTarget: null,
         transformMode: 'connect',
       });
     },
 
-    cancelConnecting: () => set({ connectingFrom: null }),
+    cancelConnecting: () => set({ connectingFrom: null, hoveredSnapTarget: null }),
 
     completeConnection: (targetNodeId, targetPortId) => {
       const { connectingFrom } = get();
@@ -2978,12 +3002,15 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         return null;
       }
 
-      // Offset parallel lanes automatically if a connection already exists between same nodes
+      // Offset parallel lanes automatically only if a connection already exists between the same node pair
       const existingBetween = scene.connections.filter(
         (c) =>
           (c.sourceId === src.id && c.targetId === dst.id) ||
           (c.sourceId === dst.id && c.targetId === src.id)
       ).length;
+      const absOffset = Math.ceil(existingBetween / 2) * 0.35;
+      const autoParallelOffset =
+        existingBetween === 0 ? 0 : existingBetween % 2 === 1 ? absOffset : -absOffset;
 
       const reqFlow = createDefaultFlow('request');
       const titleSize = scene.defaultPathTitleSize ?? DEFAULT_TEXT_STYLE.size;
@@ -3003,7 +3030,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         thickness: 0.032,
         bidirectional: true,
         animateResponseAfterRequest: false,
-        parallelOffset: existingBetween * 0.35,
+        parallelOffset: autoParallelOffset,
         titleSettings: {
           visible: true,
           text: reqFlow.payloadLabel,
@@ -3021,11 +3048,129 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
       mutateActiveScene((s) => ({ ...s, connections: [...s.connections, conn] }), true);
       set({
         connectingFrom: null,
+        hoveredSnapTarget: null,
         selectedConnectionId: conn.id,
         selectedNodeIds: [],
         transformMode: 'select',
       });
       return conn;
+    },
+
+    setHoveredSnapTarget: (target) => {
+      const prev = get().hoveredSnapTarget;
+      const prevNode = prev?.nodeId ?? null;
+      const prevPort = prev?.portId ?? null;
+      const nextNode = target?.nodeId ?? null;
+      const nextPort = target?.portId ?? null;
+      if (prevNode === nextNode && prevPort === nextPort) return;
+      set({ hoveredSnapTarget: target });
+    },
+
+    startReconnectingEndpoint: (connectionId, endpoint) => {
+      const scene = get().getActiveScene();
+      const conn = scene?.connections.find((c) => c.id === connectionId);
+      if (!scene || !conn) return;
+      const fixedNodeId = endpoint === 'source' ? conn.targetId : conn.sourceId;
+      const fixedPortId = endpoint === 'source' ? conn.targetPortId : conn.sourcePortId;
+      if (!scene.nodes.some((n) => n.id === fixedNodeId)) return;
+      set({
+        reconnectingEndpoint: {
+          connectionId,
+          endpoint,
+          fixedNodeId,
+          fixedPortId,
+        },
+        hoveredSnapTarget: null,
+        connectingFrom: null,
+        selectedConnectionId: connectionId,
+        selectedNodeIds: [],
+        selectedGroupIds: [],
+      });
+    },
+
+    cancelReconnectingEndpoint: () =>
+      set({ reconnectingEndpoint: null, hoveredSnapTarget: null }),
+
+    completeReconnectingEndpoint: (targetNodeId, targetPortId) => {
+      const { reconnectingEndpoint } = get();
+      if (!reconnectingEndpoint) return false;
+      const scene = get().getActiveScene();
+      const conn = scene?.connections.find((c) => c.id === reconnectingEndpoint.connectionId);
+      if (!scene || !conn) {
+        set({ reconnectingEndpoint: null, hoveredSnapTarget: null });
+        return false;
+      }
+      if (targetNodeId === reconnectingEndpoint.fixedNodeId) {
+        set({ reconnectingEndpoint: null, hoveredSnapTarget: null });
+        return false;
+      }
+      const nextSourceId =
+        reconnectingEndpoint.endpoint === 'source' ? targetNodeId : conn.sourceId;
+      const nextSourcePortId =
+        reconnectingEndpoint.endpoint === 'source' ? targetPortId : conn.sourcePortId;
+      const nextTargetId =
+        reconnectingEndpoint.endpoint === 'target' ? targetNodeId : conn.targetId;
+      const nextTargetPortId =
+        reconnectingEndpoint.endpoint === 'target' ? targetPortId : conn.targetPortId;
+
+      if (
+        nextSourceId === conn.sourceId &&
+        nextSourcePortId === conn.sourcePortId &&
+        nextTargetId === conn.targetId &&
+        nextTargetPortId === conn.targetPortId
+      ) {
+        set({ reconnectingEndpoint: null, hoveredSnapTarget: null });
+        return false;
+      }
+
+      const oldSrc = scene.nodes.find((n) => n.id === conn.sourceId);
+      const oldDst = scene.nodes.find((n) => n.id === conn.targetId);
+      const newSrc = scene.nodes.find((n) => n.id === nextSourceId);
+      const newDst = scene.nodes.find((n) => n.id === nextTargetId);
+      if (!newSrc || !newDst) {
+        set({ reconnectingEndpoint: null, hoveredSnapTarget: null });
+        return false;
+      }
+      const autoDefaultOld = oldSrc && oldDst ? `${oldSrc.name} → ${oldDst.name}` : null;
+      const autoTitleOld =
+        oldSrc &&
+        oldDst &&
+        autoDefaultOld &&
+        conn.label?.startsWith(`${autoDefaultOld} (`) &&
+        conn.label.endsWith(')')
+          ? conn.label.slice(`${autoDefaultOld} (`.length, -1)
+          : null;
+      const nextLabel =
+        !conn.label || conn.label === autoDefaultOld
+          ? `${newSrc.name} → ${newDst.name}`
+          : autoTitleOld !== null
+          ? `${newSrc.name} → ${newDst.name} (${autoTitleOld})`
+          : conn.label;
+
+      mutateActiveScene(
+        (s) => ({
+          ...s,
+          connections: s.connections.map((c) =>
+            c.id === conn.id
+              ? {
+                  ...c,
+                  sourceId: nextSourceId,
+                  sourcePortId: nextSourcePortId,
+                  targetId: nextTargetId,
+                  targetPortId: nextTargetPortId,
+                  label: nextLabel,
+                }
+              : c
+          ),
+        }),
+        true
+      );
+      set({
+        reconnectingEndpoint: null,
+        hoveredSnapTarget: null,
+        selectedConnectionId: conn.id,
+      });
+      return true;
     },
 
     updateConnection: (connectionId, patch, recordHistory = true) => {

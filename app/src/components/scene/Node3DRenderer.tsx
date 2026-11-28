@@ -46,6 +46,7 @@ interface Node3DRendererProps {
   onRegisterObject: (id: string, obj: THREE.Group | null) => void;
   onStartDirectDrag?: (nodeId: string, e: ThreeEvent<PointerEvent>) => void;
   onNodeRightDown?: (nodeId: string, e: ThreeEvent<PointerEvent>) => void;
+  onStartPortDrag?: (nodeId: string, portId: string, clientX: number, clientY: number) => void;
   onHoverConnectionPoint?: (pt: THREE.Vector3) => void;
 }
 
@@ -956,6 +957,7 @@ export const Node3DRenderer: React.FC<Node3DRendererProps> = ({
   onRegisterObject,
   onStartDirectDrag,
   onNodeRightDown,
+  onStartPortDrag,
   onHoverConnectionPoint,
 }) => {
   const [localHovered, setLocalHovered] = useState(false);
@@ -967,9 +969,13 @@ export const Node3DRenderer: React.FC<Node3DRendererProps> = ({
   const isSpaceHandActive = useWorkspaceStore((s) => s.isSpaceHandActive);
   const isPresenting = useWorkspaceStore((s) => s.isPresenting);
   const connectingFrom = useWorkspaceStore((s) => s.connectingFrom);
+  const reconnectingEndpoint = useWorkspaceStore((s) => s.reconnectingEndpoint);
+  const hoveredSnapTarget = useWorkspaceStore((s) => s.hoveredSnapTarget);
   const startConnecting = useWorkspaceStore((s) => s.startConnecting);
   const cancelConnecting = useWorkspaceStore((s) => s.cancelConnecting);
   const completeConnection = useWorkspaceStore((s) => s.completeConnection);
+  const completeReconnectingEndpoint = useWorkspaceStore((s) => s.completeReconnectingEndpoint);
+  const setHoveredSnapTarget = useWorkspaceStore((s) => s.setHoveredSnapTarget);
   const placeTextNode = useWorkspaceStore((s) => s.placeTextNode);
   const place2DTextNode = useWorkspaceStore((s) => s.place2DTextNode);
   const hoveredNodeId = useWorkspaceStore((s) => s.hoveredNodeId);
@@ -996,10 +1002,11 @@ export const Node3DRenderer: React.FC<Node3DRendererProps> = ({
       hoveredNodeId === node.id ||
       (hoveredGroupId !== null && node.groupId === hoveredGroupId));
   const isHandBlocked = isSpaceHandActive || transformMode === 'hand' || isPresenting;
+  const isWireActive = connectingFrom !== null || reconnectingEndpoint !== null;
   const showPorts =
     !isPresenting &&
     !isHandBlocked &&
-    (isSelected || isHovered || transformMode === 'connect' || connectingFrom !== null);
+    (isSelected || isHovered || transformMode === 'connect' || isWireActive);
 
   const localBounds = useMemo(() => getNodeLocalBounds(node), [node]);
 
@@ -1129,6 +1136,7 @@ export const Node3DRenderer: React.FC<Node3DRendererProps> = ({
       const closestPort = findClosestPortId(node, e.point);
       if (!connectingFrom) {
         startConnecting(node.id, closestPort);
+        onStartPortDrag?.(node.id, closestPort, e.clientX, e.clientY);
       } else if (connectingFrom.nodeId !== node.id) {
         completeConnection(node.id, closestPort);
       }
@@ -1151,14 +1159,22 @@ export const Node3DRenderer: React.FC<Node3DRendererProps> = ({
   const handlePortPointerDown = (e: ThreeEvent<PointerEvent>, portId: string) => {
     if (isHandBlocked || e.button !== 0) return;
     e.stopPropagation();
+    if (reconnectingEndpoint) {
+      if (reconnectingEndpoint.fixedNodeId !== node.id) {
+        completeReconnectingEndpoint(node.id, portId);
+      }
+      return;
+    }
     if (!connectingFrom) {
       startConnecting(node.id, portId);
+      onStartPortDrag?.(node.id, portId, e.clientX, e.clientY);
     } else if (connectingFrom.nodeId !== node.id) {
       completeConnection(node.id, portId);
     } else if (connectingFrom.portId === portId) {
       cancelConnecting();
     } else {
       startConnecting(node.id, portId);
+      onStartPortDrag?.(node.id, portId, e.clientX, e.clientY);
     }
   };
 
@@ -1282,17 +1298,38 @@ export const Node3DRenderer: React.FC<Node3DRendererProps> = ({
       {showPorts &&
         node.ports.map((port) => {
           const isSourcePort =
-            connectingFrom?.nodeId === node.id && connectingFrom?.portId === port.id;
+            (connectingFrom?.nodeId === node.id && connectingFrom?.portId === port.id) ||
+            (reconnectingEndpoint?.fixedNodeId === node.id &&
+              reconnectingEndpoint?.fixedPortId === port.id);
+          const isBlockedSelfPort =
+            (connectingFrom !== null && connectingFrom.nodeId === node.id && !isSourcePort) ||
+            (reconnectingEndpoint !== null &&
+              reconnectingEndpoint.fixedNodeId === node.id &&
+              !isSourcePort);
+          if (isBlockedSelfPort) return null;
+
+          const activeOriginNodeId = connectingFrom?.nodeId ?? reconnectingEndpoint?.fixedNodeId ?? null;
+          const isValidCandidate = activeOriginNodeId !== null && activeOriginNodeId !== node.id;
+          const isSnappedHere =
+            hoveredSnapTarget?.nodeId === node.id && hoveredSnapTarget?.portId === port.id;
           const isTargetHovered = hoveredPortId === port.id;
-          const isTargetCandidate =
-            connectingFrom !== null && connectingFrom.nodeId !== node.id && isTargetHovered;
+          const isTargetCandidate = isValidCandidate && (isSnappedHere || isTargetHovered);
           const portColor = isSourcePort
             ? '#c084fc'
             : isTargetCandidate
             ? '#4ade80'
+            : isValidCandidate
+            ? '#38bdf8'
             : isTargetHovered
             ? '#a78bfa'
             : '#38bdf8';
+          const portRadius = isSnappedHere
+            ? 0.145
+            : isSourcePort || isTargetHovered
+            ? 0.125
+            : isValidCandidate
+            ? 0.105
+            : 0.09;
           return (
             <group key={port.id} position={port.localOffset}>
               <mesh
@@ -1302,28 +1339,47 @@ export const Node3DRenderer: React.FC<Node3DRendererProps> = ({
                   e.stopPropagation();
                   setHoveredPortId(port.id);
                   document.body.style.cursor = 'crosshair';
-                  if (connectingFrom && connectingFrom.nodeId !== node.id) {
+                  if (isValidCandidate) {
+                    setHoveredSnapTarget({ nodeId: node.id, portId: port.id });
                     onHoverConnectionPoint?.(getPortWorldPosition(node, port.id));
                   }
                 }}
                 onPointerOut={() => {
                   setHoveredPortId((prev) => (prev === port.id ? null : prev));
-                  document.body.style.cursor = 'auto';
+                  if (!useWorkspaceStore.getState().reconnectingEndpoint) {
+                    document.body.style.cursor = 'auto';
+                  }
                 }}
               >
-                <sphereGeometry args={[0.17, 12, 12]} />
+                <sphereGeometry args={[0.19, 12, 12]} />
                 <meshBasicMaterial transparent opacity={0} depthWrite={false} />
               </mesh>
               <mesh userData={{ isOverlayHelper: true }} raycast={() => null}>
-                <sphereGeometry
-                  args={[isSourcePort || isTargetHovered ? 0.125 : 0.09, 14, 14]}
-                />
+                <sphereGeometry args={[portRadius, 14, 14]} />
                 <meshStandardMaterial
                   color={portColor}
                   emissive={portColor}
-                  emissiveIntensity={isSourcePort || isTargetHovered ? 1.6 : 1.15}
+                  emissiveIntensity={
+                    isSnappedHere ? 2.1 : isSourcePort || isTargetHovered ? 1.6 : isValidCandidate ? 1.35 : 1.15
+                  }
                 />
               </mesh>
+              {(isTargetCandidate || isSourcePort) && (
+                <mesh
+                  rotation={[Math.PI / 2, 0, 0]}
+                  userData={{ isOverlayHelper: true }}
+                  raycast={() => null}
+                >
+                  <torusGeometry args={[portRadius + 0.065, 0.02, 8, 24]} />
+                  <meshStandardMaterial
+                    color={portColor}
+                    emissive={portColor}
+                    emissiveIntensity={1.5}
+                    transparent
+                    opacity={isSnappedHere ? 0.95 : 0.7}
+                  />
+                </mesh>
+              )}
             </group>
           );
         })}

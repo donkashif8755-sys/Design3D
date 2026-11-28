@@ -587,4 +587,78 @@ describe('NEXUS 3D UI Component Verification (jsdom + RTL)', () => {
     expect(trackRowsAfter[0].getAttribute('data-track-row')).toBe(key2);
     expect(trackRowsAfter[1].getAttribute('data-track-row')).toBe(key0);
   });
+
+  it('2D canvas reveals candidate ports and magnetically reconnects arrow endpoints on drag', () => {
+    const store = useWorkspaceStore.getState();
+    store.convertSceneTo2D();
+    const nodeA = store.addNode('server', [-4, 0, 0]);
+    const nodeB = store.addNode('api_gateway', [0, 0, 0]);
+    const nodeC = store.addNode('postgresql', [4, 0, 0]);
+    store.startConnecting(nodeA.id, 'east');
+    const conn = store.completeConnection(nodeB.id, 'west')!;
+    store.clearSelection();
+
+    render(<Canvas2DView />);
+
+    // Before dragging endpoint, node C's ports are hidden
+    expect(document.querySelector(`[data-port-2d^="${nodeC.id}:"]`)).toBeNull();
+
+    // Start dragging target endpoint handle of the arrow
+    const targetHandle = document.querySelector(
+      `[data-endpoint-handle="${conn.id}:target"]`
+    ) as Element;
+    expect(targetHandle).toBeTruthy();
+
+    fireEvent.pointerDown(targetHandle, { button: 0, clientX: 460, clientY: 320 });
+    expect(useWorkspaceStore.getState().reconnectingEndpoint?.connectionId).toBe(conn.id);
+    expect(useWorkspaceStore.getState().reconnectingEndpoint?.endpoint).toBe('target');
+
+    // Candidate ports on other nodes (C & B) immediately appear, while non-fixed ports on A stay hidden
+    expect(document.querySelector(`[data-port-2d="${nodeC.id}:west"]`)).toBeTruthy();
+    expect(document.querySelector(`[data-port-2d="${nodeA.id}:north"]`)).toBeNull();
+    expect(document.querySelector(`[data-port-2d="${nodeA.id}:east"]`)).toBeTruthy();
+
+    // Drag pointer to node C's rendered west port screen coordinates (handles responsive jsdom viewport)
+    const nodeCEl = document.querySelector(`[data-node-2d="${nodeC.id}"]`) as HTMLElement;
+    const cWestBtn = document.querySelector(`[data-port-2d="${nodeC.id}:west"]`) as HTMLElement;
+    const snapClientX =
+      parseFloat(nodeCEl.style.left) +
+      (parseFloat(cWestBtn.style.left) - parseFloat(nodeCEl.style.width) / 2);
+    const snapClientY =
+      parseFloat(nodeCEl.style.top) +
+      (parseFloat(cWestBtn.style.top) - parseFloat(nodeCEl.style.height) / 2);
+    fireEvent.pointerMove(window, { clientX: snapClientX, clientY: snapClientY });
+
+    expect(useWorkspaceStore.getState().hoveredSnapTarget).toEqual({
+      nodeId: nodeC.id,
+      portId: 'west',
+    });
+    expect(cWestBtn.getAttribute('data-snapped')).toBe('true');
+
+    // Release pointer -> reconnects target end of arrow cleanly onto C's west port
+    fireEvent.pointerUp(window, { clientX: snapClientX, clientY: snapClientY });
+    const reconnected = useWorkspaceStore
+      .getState()
+      .getActiveScene()
+      .connections.find((c) => c.id === conn.id)!;
+    expect(reconnected.sourceId).toBe(nodeA.id);
+    expect(reconnected.targetId).toBe(nodeC.id);
+    expect(reconnected.targetPortId).toBe('west');
+    expect(useWorkspaceStore.getState().reconnectingEndpoint).toBeNull();
+
+    // Dragging source endpoint then clicking ESC cancels without altering endpoints
+    const sourceHandle = document.querySelector(
+      `[data-endpoint-handle="${conn.id}:source"]`
+    ) as Element;
+    fireEvent.pointerDown(sourceHandle, { button: 0, clientX: 50, clientY: 90 });
+    expect(useWorkspaceStore.getState().reconnectingEndpoint?.endpoint).toBe('source');
+    fireEvent.click(screen.getByRole('button', { name: 'ESC' }));
+    expect(useWorkspaceStore.getState().reconnectingEndpoint).toBeNull();
+    const stillConn = useWorkspaceStore
+      .getState()
+      .getActiveScene()
+      .connections.find((c) => c.id === conn.id)!;
+    expect(stillConn.sourceId).toBe(nodeA.id);
+    expect(stillConn.targetId).toBe(nodeC.id);
+  });
 });

@@ -1,4 +1,4 @@
-import React, { useMemo, useRef } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { ThreeEvent, useFrame } from '@react-three/fiber';
 import { Line } from '@react-three/drei';
@@ -220,6 +220,9 @@ export const Connection3DRenderer: React.FC<Connection3DRendererProps> = ({
   const isSpaceHandActive = useWorkspaceStore((s) => s.isSpaceHandActive);
   const isPresenting = useWorkspaceStore((s) => s.isPresenting);
   const connectingFrom = useWorkspaceStore((s) => s.connectingFrom);
+  const reconnectingEndpoint = useWorkspaceStore((s) => s.reconnectingEndpoint);
+  const startReconnectingEndpoint = useWorkspaceStore((s) => s.startReconnectingEndpoint);
+  const [hoveredEndpoint, setHoveredEndpoint] = useState<'source' | 'target' | null>(null);
 
   const isEditingPathHere =
     !isPresenting &&
@@ -348,8 +351,24 @@ export const Connection3DRenderer: React.FC<Connection3DRendererProps> = ({
     resStartTangent.clone().normalize()
   );
 
+  const isReconnectingThis = reconnectingEndpoint?.connectionId === connection.id;
+  const canDragEndpoints =
+    !isPresenting && !isHandBlocked && !connectingFrom && !reconnectingEndpoint;
+  const primaryHandleCurve =
+    connection.request.enabled || !(connection.bidirectional && connection.response.enabled)
+      ? reqPath.curve
+      : resPath.curve;
+  const reqCurveLen = Math.max(0.5, primaryHandleCurve.getLength());
+  const endpointHandleT = Math.min(0.14, 0.22 / reqCurveLen);
+  const sourceHandlePos = primaryHandleCurve.getPointAt(endpointHandleT);
+  const targetHandlePos = primaryHandleCurve.getPointAt(1 - endpointHandleT);
+  const fixedAnchorPos =
+    isReconnectingThis && reconnectingEndpoint
+      ? primaryHandleCurve.getPointAt(reconnectingEndpoint.endpoint === 'source' ? 1 : 0)
+      : null;
+
   const handlePointerDown = (e: ThreeEvent<PointerEvent>) => {
-    if (isHandBlocked || connectingFrom || e.button !== 0) return;
+    if (isHandBlocked || connectingFrom || reconnectingEndpoint || e.button !== 0) return;
     e.stopPropagation();
     if (onSelectPathHit) {
       onSelectPathHit(e, connection.id);
@@ -359,7 +378,7 @@ export const Connection3DRenderer: React.FC<Connection3DRendererProps> = ({
   };
 
   const handlePointerOver = (e: ThreeEvent<PointerEvent>) => {
-    if (isHandBlocked || connectingFrom) return;
+    if (isHandBlocked || connectingFrom || reconnectingEndpoint) return;
     e.stopPropagation();
     setHoveredConnection(connection.id);
     document.body.style.cursor = 'pointer';
@@ -369,11 +388,13 @@ export const Connection3DRenderer: React.FC<Connection3DRendererProps> = ({
     if (hoveredConnectionId === connection.id) {
       setHoveredConnection(null);
     }
-    document.body.style.cursor = 'auto';
+    if (!useWorkspaceStore.getState().reconnectingEndpoint) {
+      document.body.style.cursor = 'auto';
+    }
   };
 
   const widthMult = isSelected ? 1.75 : isHovered ? 1.4 : isDimmed ? 0.75 : 1;
-  const opacityMult = isSelected ? 1 : isHovered ? 1 : isDimmed ? 0.25 : 1;
+  const opacityMult = isReconnectingThis ? 0.16 : isSelected ? 1 : isHovered ? 1 : isDimmed ? 0.25 : 1;
 
   return (
     <group>
@@ -411,7 +432,31 @@ export const Connection3DRenderer: React.FC<Connection3DRendererProps> = ({
             transparent
             opacity={Math.min(1, connection.request.opacity * opacityMult)}
           />
-          <mesh position={reqEndPos} quaternion={reqArrowQuat}>
+          <mesh
+            position={reqEndPos}
+            quaternion={reqArrowQuat}
+            onPointerDown={(e) => {
+              if (!canDragEndpoints || e.button !== 0) return;
+              e.stopPropagation();
+              setHoveredEndpoint(null);
+              selectConnection(connection.id);
+              startReconnectingEndpoint(connection.id, 'target');
+            }}
+            onPointerOver={(e) => {
+              if (!canDragEndpoints) return;
+              e.stopPropagation();
+              setHoveredEndpoint('target');
+              setHoveredConnection(connection.id);
+              document.body.style.cursor = 'grab';
+            }}
+            onPointerOut={() => {
+              setHoveredEndpoint((prev) => (prev === 'target' ? null : prev));
+              if (hoveredConnectionId === connection.id) setHoveredConnection(null);
+              if (!useWorkspaceStore.getState().reconnectingEndpoint) {
+                document.body.style.cursor = 'auto';
+              }
+            }}
+          >
             <coneGeometry args={[isSelected ? 0.1 : 0.08, 0.22, 10]} />
             <meshStandardMaterial
               color={isSelected ? '#c084fc' : connection.request.pathColor}
@@ -458,7 +503,31 @@ export const Connection3DRenderer: React.FC<Connection3DRendererProps> = ({
             transparent
             opacity={Math.min(1, connection.response.opacity * opacityMult)}
           />
-          <mesh position={resStartPos} quaternion={resArrowQuat}>
+          <mesh
+            position={resStartPos}
+            quaternion={resArrowQuat}
+            onPointerDown={(e) => {
+              if (!canDragEndpoints || e.button !== 0) return;
+              e.stopPropagation();
+              setHoveredEndpoint(null);
+              selectConnection(connection.id);
+              startReconnectingEndpoint(connection.id, 'source');
+            }}
+            onPointerOver={(e) => {
+              if (!canDragEndpoints) return;
+              e.stopPropagation();
+              setHoveredEndpoint('source');
+              setHoveredConnection(connection.id);
+              document.body.style.cursor = 'grab';
+            }}
+            onPointerOut={() => {
+              setHoveredEndpoint((prev) => (prev === 'source' ? null : prev));
+              if (hoveredConnectionId === connection.id) setHoveredConnection(null);
+              if (!useWorkspaceStore.getState().reconnectingEndpoint) {
+                document.body.style.cursor = 'auto';
+              }
+            }}
+          >
             <coneGeometry args={[isSelected ? 0.095 : 0.075, 0.2, 10]} />
             <meshStandardMaterial
               color={isSelected ? '#4ade80' : connection.response.pathColor}
@@ -498,6 +567,91 @@ export const Connection3DRenderer: React.FC<Connection3DRendererProps> = ({
           )}
         </React.Fragment>
       ))}
+
+      {/* Draggable Endpoint Handles for Reconnecting Source or Target */}
+      {canDragEndpoints && (isSelected || isHovered) && (
+        <>
+          {(
+            [
+              {
+                key: 'source' as const,
+                pos: sourceHandlePos,
+                color: hoveredEndpoint === 'source' ? '#f0abfc' : '#a78bfa',
+                emissive: '#c084fc',
+              },
+              {
+                key: 'target' as const,
+                pos: targetHandlePos,
+                color: hoveredEndpoint === 'target' ? '#86efac' : '#4ade80',
+                emissive: '#4ade80',
+              },
+            ]
+          ).map((ep) => {
+            const epHovered = hoveredEndpoint === ep.key;
+            return (
+              <group key={`ep_${ep.key}`} position={ep.pos}>
+                <mesh
+                  userData={{ isOverlayHelper: true }}
+                  onPointerDown={(e) => {
+                    if (e.button !== 0 || isHandBlocked || connectingFrom) return;
+                    e.stopPropagation();
+                    setHoveredEndpoint(null);
+                    selectConnection(connection.id);
+                    startReconnectingEndpoint(connection.id, ep.key);
+                  }}
+                  onPointerOver={(e) => {
+                    e.stopPropagation();
+                    setHoveredEndpoint(ep.key);
+                    setHoveredConnection(connection.id);
+                    document.body.style.cursor = 'grab';
+                  }}
+                  onPointerOut={() => {
+                    setHoveredEndpoint((prev) => (prev === ep.key ? null : prev));
+                    if (!useWorkspaceStore.getState().reconnectingEndpoint) {
+                      document.body.style.cursor = 'auto';
+                    }
+                  }}
+                >
+                  <sphereGeometry args={[0.36, 12, 12]} />
+                  <meshBasicMaterial transparent opacity={0} depthWrite={false} />
+                </mesh>
+                <mesh userData={{ isOverlayHelper: true }} raycast={() => null}>
+                  <sphereGeometry args={[epHovered ? 0.115 : 0.085, 14, 14]} />
+                  <meshStandardMaterial
+                    color={ep.color}
+                    emissive={ep.emissive}
+                    emissiveIntensity={epHovered ? 1.9 : 1.25}
+                  />
+                </mesh>
+                <mesh
+                  rotation={[Math.PI / 2, 0, 0]}
+                  userData={{ isOverlayHelper: true }}
+                  raycast={() => null}
+                >
+                  <torusGeometry args={[epHovered ? 0.175 : 0.14, 0.018, 8, 24]} />
+                  <meshStandardMaterial
+                    color={ep.color}
+                    emissive={ep.emissive}
+                    emissiveIntensity={1.4}
+                    transparent
+                    opacity={epHovered ? 0.95 : 0.72}
+                  />
+                </mesh>
+              </group>
+            );
+          })}
+        </>
+      )}
+
+      {/* Fixed Anchor Highlight while Opposite Endpoint Is Being Reconnected */}
+      {isReconnectingThis && fixedAnchorPos && (
+        <group position={fixedAnchorPos}>
+          <mesh rotation={[Math.PI / 2, 0, 0]} userData={{ isOverlayHelper: true }} raycast={() => null}>
+            <torusGeometry args={[0.16, 0.025, 8, 24]} />
+            <meshStandardMaterial color="#c084fc" emissive="#c084fc" emissiveIntensity={1.7} />
+          </mesh>
+        </group>
+      )}
 
       {/* Clickable, Draggable, Resizable, Double-Click Editable Path Title Badge */}
       {(() => {

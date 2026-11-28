@@ -22,7 +22,7 @@ import {
 import { Node3DRenderer } from './Node3DRenderer';
 import { Connection3DRenderer } from './Connection3DRenderer';
 import { SelectionBoundsOverlay, getNodeWorldBox } from './SelectionBounds3D';
-import { getPortWorldPosition } from '../../engine/pathGeometry';
+import { findNearestCandidatePort, getPortWorldPosition } from '../../engine/pathGeometry';
 import { LabelLayoutContext, RegisteredLabelEntry } from './LabelLayoutContext';
 import {
   LabelLayoutCandidate,
@@ -64,9 +64,17 @@ interface SceneControllerProps {
   altHeld: boolean;
   marqueeTriggerRef: React.MutableRefObject<((rect: MarqueeRect, additive: boolean) => void) | null>;
   dropRaycasterRef: React.MutableRefObject<((clientX: number, clientY: number, planeY?: number) => Vec3 | null) | null>;
+  snapPortMatcherRef: React.MutableRefObject<
+    ((clientX: number, clientY: number, excludeNodeId: string, planeY?: number) => {
+      hit: Vec3 | null;
+      match: ReturnType<typeof findNearestCandidatePort>;
+    }) | null
+  >;
   onStartDirectDrag: (nodeId: string, e: ThreeEvent<PointerEvent>) => void;
   onNodeRightDown: (nodeId: string, e: ThreeEvent<PointerEvent>) => void;
   onEmptyGroundPointerDown: (e: ThreeEvent<PointerEvent>) => void;
+  onStartPortDrag: (nodeId: string, portId: string, clientX: number, clientY: number) => void;
+  isWireDragging: boolean;
   alignmentGuides: AlignmentGuide[];
 }
 
@@ -90,9 +98,12 @@ const SceneController: React.FC<SceneControllerProps> = ({
   altHeld,
   marqueeTriggerRef,
   dropRaycasterRef,
+  snapPortMatcherRef,
   onStartDirectDrag,
   onNodeRightDown,
   onEmptyGroundPointerDown,
+  onStartPortDrag,
+  isWireDragging,
   alignmentGuides,
 }) => {
   const orbitRef = useRef<OrbitControlsImpl>(null);
@@ -141,6 +152,9 @@ const SceneController: React.FC<SceneControllerProps> = ({
   const selectConnection = useWorkspaceStore((s) => s.selectConnection);
   const connectingFrom = useWorkspaceStore((s) => s.connectingFrom);
   const cancelConnecting = useWorkspaceStore((s) => s.cancelConnecting);
+  const reconnectingEndpoint = useWorkspaceStore((s) => s.reconnectingEndpoint);
+  const hoveredSnapTarget = useWorkspaceStore((s) => s.hoveredSnapTarget);
+  const setHoveredSnapTarget = useWorkspaceStore((s) => s.setHoveredSnapTarget);
   const placeTextNode = useWorkspaceStore((s) => s.placeTextNode);
   const place2DTextNode = useWorkspaceStore((s) => s.place2DTextNode);
   const setSelectedNodes = useWorkspaceStore((s) => s.setSelectedNodes);
@@ -342,7 +356,63 @@ const SceneController: React.FC<SceneControllerProps> = ({
       }
       return null;
     };
-  }, [camera, dropRaycasterRef, gl.domElement]);
+
+    snapPortMatcherRef.current = (
+      clientX: number,
+      clientY: number,
+      excludeNodeId: string,
+      planeY = 0.4
+    ) => {
+      const rect = gl.domElement.getBoundingClientRect();
+      const hit = dropRaycasterRef.current?.(clientX, clientY, planeY) ??
+        dropRaycasterRef.current?.(clientX, clientY, 0) ??
+        null;
+      const sceneNodes = useWorkspaceStore.getState().getActiveScene().nodes;
+
+      // Primary: project 3D candidate ports to screen space so elevated/rotated nodes snap reliably
+      if (rect.width > 0 && rect.height > 0) {
+        camera.updateMatrixWorld();
+        const lx = clientX - rect.left;
+        const ly = clientY - rect.top;
+        let bestScreenMatch: ReturnType<typeof findNearestCandidatePort> = null;
+        let bestScreenDist = 34;
+
+        for (const n of sceneNodes) {
+          if (n.visible === false || n.id === excludeNodeId) continue;
+          for (const port of n.ports) {
+            const wp = getPortWorldPosition(n, port.id);
+            const proj = wp.clone().project(camera);
+            if (proj.z < -1 || proj.z > 1) continue;
+            const sx = (proj.x * 0.5 + 0.5) * rect.width;
+            const sy = (-proj.y * 0.5 + 0.5) * rect.height;
+            const sd = Math.hypot(sx - lx, sy - ly);
+            if (sd <= bestScreenDist) {
+              bestScreenDist = sd;
+              bestScreenMatch = {
+                nodeId: n.id,
+                portId: port.id,
+                worldPos: wp,
+                distance: hit ? Math.hypot(wp.x - hit[0], wp.z - hit[2]) : sd,
+              };
+            }
+          }
+        }
+        if (bestScreenMatch) {
+          return { hit, match: bestScreenMatch };
+        }
+      }
+
+      if (!hit) return { hit: null, match: null };
+      const worldMatch = findNearestCandidatePort(
+        sceneNodes,
+        { x: hit[0], y: hit[1], z: hit[2] },
+        excludeNodeId,
+        0.95,
+        { planarXZ: true }
+      );
+      return { hit, match: worldMatch };
+    };
+  }, [camera, dropRaycasterRef, gl.domElement, snapPortMatcherRef]);
 
   // Ctrl + Mouse Wheel smooth zoom toward cursor
   useEffect(() => {
@@ -545,16 +615,55 @@ const SceneController: React.FC<SceneControllerProps> = ({
     });
   };
 
-  const connectingStartPos = useMemo(() => {
-    if (!connectingFrom) return null;
-    const node = activeScene.nodes.find((n) => n.id === connectingFrom.nodeId);
-    if (!node) return null;
-    return getPortWorldPosition(node, connectingFrom.portId);
-  }, [connectingFrom, activeScene.nodes]);
+  const liveWirePreview = useMemo(() => {
+    if (connectingFrom) {
+      const node = activeScene.nodes.find((n) => n.id === connectingFrom.nodeId);
+      if (!node) return null;
+      const snapNode = hoveredSnapTarget
+        ? activeScene.nodes.find((n) => n.id === hoveredSnapTarget.nodeId)
+        : null;
+      return {
+        fixedPos: getPortWorldPosition(node, connectingFrom.portId),
+        endPos:
+          snapNode && hoveredSnapTarget
+            ? getPortWorldPosition(snapNode, hoveredSnapTarget.portId)
+            : cursorPoint,
+        pointTowardFixed: false,
+        snapped: Boolean(snapNode && hoveredSnapTarget),
+      };
+    }
+    if (reconnectingEndpoint) {
+      const fixedNode = activeScene.nodes.find((n) => n.id === reconnectingEndpoint.fixedNodeId);
+      if (!fixedNode) return null;
+      const snapNode = hoveredSnapTarget
+        ? activeScene.nodes.find((n) => n.id === hoveredSnapTarget.nodeId)
+        : null;
+      return {
+        fixedPos: getPortWorldPosition(fixedNode, reconnectingEndpoint.fixedPortId),
+        endPos:
+          snapNode && hoveredSnapTarget
+            ? getPortWorldPosition(snapNode, hoveredSnapTarget.portId)
+            : cursorPoint,
+        pointTowardFixed: reconnectingEndpoint.endpoint === 'source',
+        snapped: Boolean(snapNode && hoveredSnapTarget),
+      };
+    }
+    return null;
+  }, [activeScene.nodes, connectingFrom, reconnectingEndpoint, hoveredSnapTarget, cursorPoint]);
 
   const handleGroundPointerMove = (e: ThreeEvent<PointerEvent>) => {
-    if (connectingFrom) {
-      setCursorPoint(e.point.clone());
+    if (connectingFrom && !isWireDragging) {
+      const { match } =
+        snapPortMatcherRef.current?.(e.clientX, e.clientY, connectingFrom.nodeId, 0.4) ?? {
+          match: null,
+        };
+      if (match) {
+        setHoveredSnapTarget({ nodeId: match.nodeId, portId: match.portId });
+        setCursorPoint(match.worldPos.clone());
+      } else {
+        setHoveredSnapTarget(null);
+        setCursorPoint(e.point.clone());
+      }
     }
   };
 
@@ -627,7 +736,7 @@ const SceneController: React.FC<SceneControllerProps> = ({
       <OrbitControls
         ref={orbitRef}
         makeDefault
-        enabled={!isTransforming && !isEditingText && !isLabelInteracting}
+        enabled={!isTransforming && !isEditingText && !isLabelInteracting && !isWireDragging}
         enableDamping
         dampingFactor={0.08}
         autoRotate={isPresenting && presentAutoOrbit}
@@ -723,8 +832,9 @@ const SceneController: React.FC<SceneControllerProps> = ({
           onRegisterObject={handleRegisterNodeObject}
           onStartDirectDrag={onStartDirectDrag}
           onNodeRightDown={onNodeRightDown}
+          onStartPortDrag={onStartPortDrag}
           onHoverConnectionPoint={(pt) => {
-            if (connectingFrom) setCursorPoint(pt);
+            if (connectingFrom || reconnectingEndpoint) setCursorPoint(pt);
           }}
         />
       ))}
@@ -785,24 +895,50 @@ const SceneController: React.FC<SceneControllerProps> = ({
       })}
 
       {/* Live Connection Rubber-Band Preview */}
-      {connectingStartPos && cursorPoint && (
-        <Line
-          points={[
-            connectingStartPos,
-            new THREE.Vector3(
-              (connectingStartPos.x + cursorPoint.x) / 2,
-              Math.max(connectingStartPos.y, cursorPoint.y) + 0.8,
-              (connectingStartPos.z + cursorPoint.z) / 2
-            ),
-            cursorPoint,
-          ]}
-          color="#c084fc"
-          lineWidth={2.5}
-          dashed
-          dashSize={0.22}
-          gapSize={0.12}
-        />
-      )}
+      {liveWirePreview &&
+        liveWirePreview.endPos &&
+        (() => {
+          const a = liveWirePreview.fixedPos;
+          const b = liveWirePreview.endPos;
+          const mid = new THREE.Vector3(
+            (a.x + b.x) / 2,
+            Math.max(a.y, b.y) + 0.85,
+            (a.z + b.z) / 2
+          );
+          const curve = new THREE.QuadraticBezierCurve3(a, mid, b);
+          const wirePts = curve.getPoints(24);
+          const tipT = liveWirePreview.pointTowardFixed ? 0.06 : 0.94;
+          const tipPos = curve.getPointAt(tipT);
+          const tangent = curve.getTangentAt(tipT);
+          if (liveWirePreview.pointTowardFixed) tangent.negate();
+          const arrowQuat = new THREE.Quaternion().setFromUnitVectors(
+            new THREE.Vector3(0, 1, 0),
+            tangent.lengthSq() > 1e-6 ? tangent.normalize() : new THREE.Vector3(0, 1, 0)
+          );
+          const wireColor = liveWirePreview.snapped ? '#4ade80' : '#c084fc';
+          return (
+            <group>
+              <Line
+                points={wirePts}
+                color={wireColor}
+                lineWidth={liveWirePreview.snapped ? 3.2 : 2.5}
+                dashed={!liveWirePreview.snapped}
+                dashSize={0.22}
+                gapSize={0.12}
+              />
+              <mesh position={tipPos} quaternion={arrowQuat}>
+                <coneGeometry args={[0.1, 0.24, 12]} />
+                <meshStandardMaterial color={wireColor} emissive={wireColor} emissiveIntensity={1.5} />
+              </mesh>
+              {liveWirePreview.snapped && (
+                <mesh position={b} rotation={[Math.PI / 2, 0, 0]}>
+                  <torusGeometry args={[0.24, 0.032, 10, 28]} />
+                  <meshStandardMaterial color="#4ade80" emissive="#4ade80" emissiveIntensity={1.8} />
+                </mesh>
+              )}
+            </group>
+          );
+        })()}
 
       {/* Interactive 3D XYZ Transform Gizmo (Single or Multi-Selection) */}
       {!isPresenting && gizmoTargetObj && gizmoMode && !anySelectedLocked && (
@@ -899,6 +1035,12 @@ export const SceneCanvas: React.FC = () => {
   const nodeObjects = useRef<Record<string, THREE.Group | null>>({});
   const marqueeTriggerRef = useRef<((rect: MarqueeRect, additive: boolean) => void) | null>(null);
   const dropRaycasterRef = useRef<((clientX: number, clientY: number, planeY?: number) => Vec3 | null) | null>(null);
+  const snapPortMatcherRef = useRef<
+    ((clientX: number, clientY: number, excludeNodeId: string, planeY?: number) => {
+      hit: Vec3 | null;
+      match: ReturnType<typeof findNearestCandidatePort>;
+    }) | null
+  >(null);
 
   const [isTransforming, setIsTransforming] = useState(false);
   const [cursorPoint, setCursorPoint] = useState<THREE.Vector3 | null>(null);
@@ -917,6 +1059,12 @@ export const SceneCanvas: React.FC = () => {
   const isPresenting = useWorkspaceStore((s) => s.isPresenting);
   const connectingFrom = useWorkspaceStore((s) => s.connectingFrom);
   const cancelConnecting = useWorkspaceStore((s) => s.cancelConnecting);
+  const completeConnection = useWorkspaceStore((s) => s.completeConnection);
+  const reconnectingEndpoint = useWorkspaceStore((s) => s.reconnectingEndpoint);
+  const cancelReconnectingEndpoint = useWorkspaceStore((s) => s.cancelReconnectingEndpoint);
+  const completeReconnectingEndpoint = useWorkspaceStore((s) => s.completeReconnectingEndpoint);
+  const setHoveredSnapTarget = useWorkspaceStore((s) => s.setHoveredSnapTarget);
+  const [isPortDragging, setIsPortDragging] = useState(false);
   const clearSelection = useWorkspaceStore((s) => s.clearSelection);
   const updateNodesBatch = useWorkspaceStore((s) => s.updateNodesBatch);
   const pushHistorySnapshot = useWorkspaceStore((s) => s.pushHistorySnapshot);
@@ -944,6 +1092,180 @@ export const SceneCanvas: React.FC = () => {
       window.removeEventListener('blur', onBlur);
     };
   }, []);
+
+  const handleStartPortDrag = useCallback(
+    (sourceNodeId: string, sourcePortId: string, startX: number, startY: number) => {
+      const scene0 = useWorkspaceStore.getState().getActiveScene();
+      const srcNode = scene0.nodes.find((n) => n.id === sourceNodeId);
+      const planeY = srcNode ? Math.max(0.25, getPortWorldPosition(srcNode, sourcePortId).y) : 0.4;
+      if (srcNode) {
+        setCursorPoint(getPortWorldPosition(srcNode, sourcePortId));
+      }
+      setIsPortDragging(true);
+      let maxMoved = 0;
+
+      const resolveMatch = (clientX: number, clientY: number) => {
+        if (snapPortMatcherRef.current) {
+          return snapPortMatcherRef.current(clientX, clientY, sourceNodeId, planeY);
+        }
+        const hit =
+          dropRaycasterRef.current?.(clientX, clientY, planeY) ??
+          dropRaycasterRef.current?.(clientX, clientY, 0);
+        if (!hit) return { hit: null, match: null };
+        const st = useWorkspaceStore.getState();
+        const match = findNearestCandidatePort(
+          st.getActiveScene().nodes,
+          { x: hit[0], y: hit[1], z: hit[2] },
+          sourceNodeId,
+          0.95,
+          { planarXZ: true }
+        );
+        return { hit, match };
+      };
+
+      const onMove = (ev: PointerEvent) => {
+        maxMoved = Math.max(maxMoved, Math.hypot(ev.clientX - startX, ev.clientY - startY));
+        if (maxMoved <= 6) return;
+        const { hit, match } = resolveMatch(ev.clientX, ev.clientY);
+        if (match) {
+          setHoveredSnapTarget({ nodeId: match.nodeId, portId: match.portId });
+          setCursorPoint(match.worldPos.clone());
+        } else {
+          setHoveredSnapTarget(null);
+          if (hit) setCursorPoint(new THREE.Vector3(hit[0], hit[1], hit[2]));
+        }
+      };
+
+      const cleanup = () => {
+        setIsPortDragging(false);
+        document.body.style.cursor = 'auto';
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onCancel);
+      };
+
+      const onUp = (ev: PointerEvent) => {
+        cleanup();
+        if (maxMoved > 6) {
+          const { match } = resolveMatch(ev.clientX, ev.clientY);
+          const fallbackSnap = useWorkspaceStore.getState().hoveredSnapTarget;
+          const target = match ?? fallbackSnap;
+          if (target) {
+            completeConnection(target.nodeId, target.portId);
+          } else {
+            cancelConnecting();
+          }
+          setCursorPoint(null);
+        }
+      };
+
+      const onCancel = () => {
+        cleanup();
+        cancelConnecting();
+        setCursorPoint(null);
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onCancel);
+    },
+    [cancelConnecting, completeConnection, setHoveredSnapTarget]
+  );
+
+  useEffect(() => {
+    if (!reconnectingEndpoint) return;
+    const st0 = useWorkspaceStore.getState();
+    const scene0 = st0.getActiveScene();
+    const conn0 = scene0.connections.find((c) => c.id === reconnectingEndpoint.connectionId);
+    let planeY = 0.4;
+    if (conn0) {
+      const movingNodeId =
+        reconnectingEndpoint.endpoint === 'source' ? conn0.sourceId : conn0.targetId;
+      const movingPortId =
+        reconnectingEndpoint.endpoint === 'source' ? conn0.sourcePortId : conn0.targetPortId;
+      const movingNode = scene0.nodes.find((n) => n.id === movingNodeId);
+      if (movingNode) {
+        const startWorld = getPortWorldPosition(movingNode, movingPortId);
+        planeY = Math.max(0.25, startWorld.y);
+        setCursorPoint(startWorld);
+      }
+    }
+
+    document.body.style.cursor = 'grabbing';
+    let firstMovePos: { x: number; y: number } | null = null;
+
+    const resolveSnap = (clientX: number, clientY: number) => {
+      if (snapPortMatcherRef.current) {
+        return snapPortMatcherRef.current(
+          clientX,
+          clientY,
+          reconnectingEndpoint.fixedNodeId,
+          planeY
+        );
+      }
+      const hit =
+        dropRaycasterRef.current?.(clientX, clientY, planeY) ??
+        dropRaycasterRef.current?.(clientX, clientY, 0);
+      if (!hit) return { hit: null, match: null };
+      const st = useWorkspaceStore.getState();
+      const match = findNearestCandidatePort(
+        st.getActiveScene().nodes,
+        { x: hit[0], y: hit[1], z: hit[2] },
+        reconnectingEndpoint.fixedNodeId,
+        0.95,
+        { planarXZ: true }
+      );
+      return { hit, match };
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      if (!firstMovePos) {
+        firstMovePos = { x: ev.clientX, y: ev.clientY };
+      }
+      const { hit, match } = resolveSnap(ev.clientX, ev.clientY);
+      if (match) {
+        setHoveredSnapTarget({ nodeId: match.nodeId, portId: match.portId });
+        setCursorPoint(match.worldPos.clone());
+      } else {
+        setHoveredSnapTarget(null);
+        if (hit) setCursorPoint(new THREE.Vector3(hit[0], hit[1], hit[2]));
+      }
+    };
+
+    const onUp = (ev: PointerEvent) => {
+      document.body.style.cursor = 'auto';
+      const { match } = resolveSnap(ev.clientX, ev.clientY);
+      const fallback = useWorkspaceStore.getState().hoveredSnapTarget;
+      const target = match ?? fallback;
+      if (target && firstMovePos !== null) {
+        completeReconnectingEndpoint(target.nodeId, target.portId);
+      } else {
+        cancelReconnectingEndpoint();
+      }
+      setCursorPoint(null);
+    };
+
+    const onCancel = () => {
+      document.body.style.cursor = 'auto';
+      cancelReconnectingEndpoint();
+      setCursorPoint(null);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    return () => {
+      document.body.style.cursor = 'auto';
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+    };
+  }, [
+    reconnectingEndpoint,
+    cancelReconnectingEndpoint,
+    completeReconnectingEndpoint,
+    setHoveredSnapTarget,
+  ]);
 
   // Right-click tracking so Orbit drag (>5px) does NOT trigger context menu
   const rightDownRef = useRef<{ x: number; y: number; nodeId?: string } | null>(null);
@@ -1212,6 +1534,8 @@ export const SceneCanvas: React.FC = () => {
 
   const cursorStyle = isPresenting
     ? 'grab'
+    : reconnectingEndpoint || isPortDragging
+    ? 'grabbing'
     : isHandMode
     ? isPanningDrag
       ? 'grabbing'
@@ -1264,9 +1588,12 @@ export const SceneCanvas: React.FC = () => {
           altHeld={altHeld}
           marqueeTriggerRef={marqueeTriggerRef}
           dropRaycasterRef={dropRaycasterRef}
+          snapPortMatcherRef={snapPortMatcherRef}
           onStartDirectDrag={handleStartDirectDrag}
           onNodeRightDown={handleNodeRightDown}
           onEmptyGroundPointerDown={handleEmptyGroundPointerDown}
+          onStartPortDrag={handleStartPortDrag}
+          isWireDragging={Boolean(reconnectingEndpoint || isPortDragging)}
           alignmentGuides={alignmentGuides}
         />
       </Canvas>
@@ -1318,7 +1645,7 @@ export const SceneCanvas: React.FC = () => {
       {/* Active Connect Mode Banner */}
       {connectingFrom && (
         <div
-          className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-1.5 rounded-full text-[11.5px] font-semibold"
+          className="absolute bottom-10 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-1.5 rounded-full text-[11.5px] font-semibold whitespace-nowrap"
           style={{
             background: 'var(--bg-card)',
             border: '1.5px solid var(--accent-primary)',
@@ -1327,9 +1654,32 @@ export const SceneCanvas: React.FC = () => {
           }}
         >
           <span className="w-2 h-2 rounded-full bg-purple-400 animate-pulse" />
-          Click any destination component or port to connect
+          Drag or click any destination component point to connect
           <button
             onClick={cancelConnecting}
+            className="ml-1 px-1.5 py-0.5 rounded text-[10.5px] font-bold"
+            style={{ background: 'var(--bg-pill)', border: '1px solid var(--border-subtle)' }}
+          >
+            ESC
+          </button>
+        </div>
+      )}
+
+      {/* Active Reconnect Endpoint Banner */}
+      {reconnectingEndpoint && (
+        <div
+          className="absolute bottom-10 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-1.5 rounded-full text-[11.5px] font-semibold whitespace-nowrap"
+          style={{
+            background: 'var(--bg-card)',
+            border: '1.5px solid #4ade80',
+            boxShadow: 'var(--shadow-tactile)',
+            color: 'var(--text-primary)',
+          }}
+        >
+          <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+          Drop endpoint onto any highlighted component point to reconnect
+          <button
+            onClick={cancelReconnectingEndpoint}
             className="ml-1 px-1.5 py-0.5 rounded text-[10.5px] font-bold"
             style={{ background: 'var(--bg-pill)', border: '1px solid var(--border-subtle)' }}
           >
@@ -1343,7 +1693,7 @@ export const SceneCanvas: React.FC = () => {
         <div
           role="status"
           aria-label="Text placement mode"
-          className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-1.5 rounded-full text-[11.5px] font-semibold"
+          className="absolute bottom-10 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-1.5 rounded-full text-[11.5px] font-semibold whitespace-nowrap"
           style={{
             background: 'var(--bg-card)',
             border: '1.5px solid var(--accent-primary)',

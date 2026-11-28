@@ -355,7 +355,9 @@ export function App() {
       if (e.key === 'Escape') {
         const st = useWorkspaceStore.getState();
         setContextMenu(null);
-        if (st.connectingFrom) {
+        if (st.reconnectingEndpoint) {
+          st.cancelReconnectingEndpoint();
+        } else if (st.connectingFrom) {
           cancelConnecting();
         } else if (searchOpen) {
           setSearchOpen(false);

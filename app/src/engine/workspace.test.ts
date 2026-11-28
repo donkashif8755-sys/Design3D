@@ -30,6 +30,7 @@ import {
   computeCornerResizeUpdates,
   evaluateFlowPacketFrame,
   findClosestPortId,
+  findNearestCandidatePort,
   getEffectiveFlowDelay,
   getEffectiveFlowDuration,
   getOrderedSceneTrackRefs,
@@ -1143,5 +1144,108 @@ describe('NEXUS 3D Workspace Engine & Store', () => {
       store.convertSceneTo3D();
       expect(useWorkspaceStore.getState().getActiveScene().dimension).toBe('3d');
     }
+  });
+
+  it('supports magnetic candidate port snapping & dragging source/target arrow endpoints with undo/redo', () => {
+    const store = useWorkspaceStore.getState();
+    const nodeA = store.addNode('server', [-4, 0, 0]);
+    const nodeB = store.addNode('api_gateway', [0, 0, 0]);
+    const nodeC = store.addNode('postgresql', [4, 0, 0]);
+
+    const portCWest = getPortWorldPosition(nodeC, 'west');
+    const snapNearC = findNearestCandidatePort(
+      useWorkspaceStore.getState().getActiveScene().nodes,
+      { x: portCWest.x + 0.15, y: 0.4, z: portCWest.z - 0.1 },
+      nodeA.id,
+      0.95,
+      { planarXZ: true }
+    );
+    expect(snapNearC?.nodeId).toBe(nodeC.id);
+    expect(snapNearC?.portId).toBe('west');
+
+    const missFar = findNearestCandidatePort(
+      useWorkspaceStore.getState().getActiveScene().nodes,
+      { x: 50, y: 0, z: 50 },
+      nodeA.id,
+      0.95,
+      { planarXZ: true }
+    );
+    expect(missFar).toBeNull();
+
+    // Connect A (east) -> B (west)
+    store.startConnecting(nodeA.id, 'east');
+    const conn = store.completeConnection(nodeB.id, 'west');
+    expect(conn).not.toBeNull();
+
+    // Drag Target arrowhead from B to C (west)
+    store.startReconnectingEndpoint(conn!.id, 'target');
+    expect(useWorkspaceStore.getState().reconnectingEndpoint).toEqual({
+      connectionId: conn!.id,
+      endpoint: 'target',
+      fixedNodeId: nodeA.id,
+      fixedPortId: 'east',
+    });
+    expect(store.completeReconnectingEndpoint(nodeC.id, 'west')).toBe(true);
+    let updated = useWorkspaceStore
+      .getState()
+      .getActiveScene()
+      .connections.find((c) => c.id === conn!.id)!;
+    expect(updated.sourceId).toBe(nodeA.id);
+    expect(updated.targetId).toBe(nodeC.id);
+    expect(updated.targetPortId).toBe('west');
+    expect(updated.label).toBe(`${nodeA.name} → ${nodeC.name}`);
+
+    // Prevent self-loop when dragging Source endpoint onto C (same fixed node)
+    store.startReconnectingEndpoint(conn!.id, 'source');
+    expect(store.completeReconnectingEndpoint(nodeC.id, 'east')).toBe(false);
+    expect(useWorkspaceStore.getState().reconnectingEndpoint).toBeNull();
+
+    // Drag Source endpoint cleanly onto B (north)
+    store.startReconnectingEndpoint(conn!.id, 'source');
+    expect(store.completeReconnectingEndpoint(nodeB.id, 'north')).toBe(true);
+    updated = useWorkspaceStore
+      .getState()
+      .getActiveScene()
+      .connections.find((c) => c.id === conn!.id)!;
+    expect(updated.sourceId).toBe(nodeB.id);
+    expect(updated.sourcePortId).toBe('north');
+    expect(updated.targetId).toBe(nodeC.id);
+    expect(updated.label).toBe(`${nodeB.name} → ${nodeC.name}`);
+
+    // Undo restores A -> C, second Undo restores A -> B, Redo restores A -> C
+    store.undo();
+    updated = useWorkspaceStore
+      .getState()
+      .getActiveScene()
+      .connections.find((c) => c.id === conn!.id)!;
+    expect(updated.sourceId).toBe(nodeA.id);
+    expect(updated.sourcePortId).toBe('east');
+    expect(updated.targetId).toBe(nodeC.id);
+
+    store.undo();
+    updated = useWorkspaceStore
+      .getState()
+      .getActiveScene()
+      .connections.find((c) => c.id === conn!.id)!;
+    expect(updated.sourceId).toBe(nodeA.id);
+    expect(updated.targetId).toBe(nodeB.id);
+    expect(updated.targetPortId).toBe('west');
+
+    store.redo();
+    updated = useWorkspaceStore
+      .getState()
+      .getActiveScene()
+      .connections.find((c) => c.id === conn!.id)!;
+    expect(updated.targetId).toBe(nodeC.id);
+
+    // Rewiring a titled connection preserves its " (Title)" suffix for Layers sync
+    store.renamePathTitle(conn!.id, 'DB Route');
+    store.startReconnectingEndpoint(conn!.id, 'source');
+    expect(store.completeReconnectingEndpoint(nodeB.id, 'north')).toBe(true);
+    const updatedTitled = useWorkspaceStore
+      .getState()
+      .getActiveScene()
+      .connections.find((c) => c.id === conn!.id)!;
+    expect(updatedTitled.label).toBe(`${nodeB.name} → ${nodeC.name} (DB Route)`);
   });
 });
