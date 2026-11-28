@@ -1,8 +1,10 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
   Film,
+  GripVertical,
+  ListOrdered,
   OctagonX,
   Pause,
   Play,
@@ -10,10 +12,12 @@ import {
   Repeat1,
   RotateCcw,
   Square,
+  Wand2,
 } from 'lucide-react';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import { InlineTextEditor } from '../common/InlineTextEditor';
-import { getEffectiveFlowDelay } from '../../engine/pathGeometry';
+import { getEffectiveFlowDelay, getOrderedSceneTrackRefs } from '../../engine/pathGeometry';
+import { TimelineFlowPattern } from '../../types/workspace';
 
 const TimelineTimeDisplay: React.FC = () => {
   const currentTime = useWorkspaceStore((s) => s.currentTime);
@@ -66,6 +70,7 @@ const TimelinePlayheadLine: React.FC = () => {
 };
 
 interface SequencerTrack {
+  trackKey: string;
   connId: string;
   connLabel: string;
   role: 'request' | 'response' | 'extra';
@@ -143,7 +148,31 @@ export const AnimationTimeline: React.FC = () => {
   const [collapsed, setCollapsed] = useState(false);
   const [dockHeight, setDockHeight] = useState(172);
   const [activeClipDrag, setActiveClipDrag] = useState<ActiveClipDrag | null>(null);
+  const [dragTrackKey, setDragTrackKey] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ key: string; placement: 'before' | 'after' } | null>(
+    null
+  );
+  const [patternMenuOpen, setPatternMenuOpen] = useState(false);
+  const patternMenuRef = useRef<HTMLDivElement>(null);
   const tracksLaneRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!patternMenuOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (patternMenuRef.current && !patternMenuRef.current.contains(e.target as Node)) {
+        setPatternMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPatternMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [patternMenuOpen]);
 
   const activeScene = useWorkspaceStore((s) => s.getActiveScene());
   const selectedConnectionId = useWorkspaceStore((s) => s.selectedConnectionId);
@@ -152,6 +181,8 @@ export const AnimationTimeline: React.FC = () => {
   const setRenamingTarget = useWorkspaceStore((s) => s.setRenamingTarget);
   const renamePathTitle = useWorkspaceStore((s) => s.renamePathTitle);
   const updateConnectionFlow = useWorkspaceStore((s) => s.updateConnectionFlow);
+  const reorderTimelineTracks = useWorkspaceStore((s) => s.reorderTimelineTracks);
+  const applyTimelinePattern = useWorkspaceStore((s) => s.applyTimelinePattern);
   const pushHistorySnapshot = useWorkspaceStore((s) => s.pushHistorySnapshot);
 
   const playbackState = useWorkspaceStore((s) => s.playbackState);
@@ -171,61 +202,34 @@ export const AnimationTimeline: React.FC = () => {
   const stopMarkers: number[] = activeScene.stopMarkers ?? [];
 
   const tracks = useMemo<SequencerTrack[]>(() => {
-    return activeScene.connections.flatMap((c) => {
-      const list: SequencerTrack[] = [];
-      if (c.enabled && c.request.enabled) {
-        const titleTxt = c.titleSettings?.text?.trim();
-        const flowName =
-          titleTxt && titleTxt !== 'Payload' && titleTxt === c.request.payloadLabel
-            ? titleTxt
-            : c.request.name;
-        list.push({
-          connId: c.id,
-          connLabel: c.label,
-          role: 'request',
-          flowId: c.request.id,
-          prefix: c.request.httpMethod ?? 'REQ',
-          flowName,
-          color: c.request.packetColor,
-          delay: c.request.delay,
-          duration: c.request.duration,
-          speed: c.request.speed,
-        });
-      }
-      if (c.enabled && c.bidirectional && c.response.enabled) {
-        list.push({
-          connId: c.id,
-          connLabel: c.label,
-          role: 'response',
-          flowId: c.response.id,
-          prefix: c.response.statusLabel ?? 'RES',
-          flowName: c.response.name,
-          color: c.response.packetColor,
-          delay: getEffectiveFlowDelay(c, c.response),
-          duration: c.response.duration,
-          speed: c.response.speed,
-          afterRequest: Boolean(c.animateResponseAfterRequest),
-        });
-      }
-      c.extraAnimations.forEach((ex) => {
-        if (c.enabled && ex.enabled) {
-          list.push({
-            connId: c.id,
-            connLabel: c.label,
-            role: 'extra',
-            flowId: ex.id,
-            prefix: 'FX',
-            flowName: ex.name,
-            color: ex.packetColor,
-            delay: ex.delay,
-            duration: ex.duration,
-            speed: ex.speed,
-          });
-        }
-      });
-      return list;
+    return getOrderedSceneTrackRefs(activeScene).map(({ key, connId, connLabel, role, flow, conn }) => {
+      const titleTxt = conn.titleSettings?.text?.trim();
+      const flowName =
+        role === 'request' && titleTxt && titleTxt !== 'Payload' && titleTxt === conn.request.payloadLabel
+          ? titleTxt
+          : flow.name;
+      const prefix =
+        role === 'request'
+          ? flow.httpMethod ?? 'REQ'
+          : role === 'response'
+          ? flow.statusLabel ?? 'RES'
+          : 'FX';
+      return {
+        trackKey: key,
+        connId,
+        connLabel,
+        role,
+        flowId: flow.id,
+        prefix,
+        flowName,
+        color: flow.packetColor,
+        delay: role === 'response' ? getEffectiveFlowDelay(conn, flow) : flow.delay,
+        duration: flow.duration,
+        speed: flow.speed,
+        afterRequest: role === 'response' ? Boolean(conn.animateResponseAfterRequest) : false,
+      };
     });
-  }, [activeScene.connections]);
+  }, [activeScene]);
 
   const rulerTicks = useMemo(() => {
     const dur = Math.max(1, timelineDuration);
@@ -445,6 +449,85 @@ export const AnimationTimeline: React.FC = () => {
             <span>Stop Here</span>
           </button>
 
+          {/* One-click Staircase Flow & Timeline Flow Pattern Switcher */}
+          <button
+            type="button"
+            disabled={tracks.length === 0}
+            onClick={() => applyTimelinePattern('staircase')}
+            className="flex items-center gap-1 px-2 py-1 rounded-[7px] text-[10px] font-bold disabled:opacity-40"
+            style={{
+              background: 'var(--bg-accent-soft)',
+              border: '1px solid var(--border-accent)',
+              color: 'var(--accent-secondary)',
+            }}
+            title="Staircase Flow: cascade all timeline tracks smoothly step by step"
+            aria-label="Apply Staircase Flow"
+          >
+            <ListOrdered size={11} />
+            <span>Staircase</span>
+          </button>
+
+          <div ref={patternMenuRef} className="relative">
+            <button
+              type="button"
+              disabled={tracks.length === 0}
+              onClick={() => setPatternMenuOpen(!patternMenuOpen)}
+              className="flex items-center gap-1 px-1.5 py-1 rounded-[7px] text-[10px] font-bold disabled:opacity-40"
+              style={{
+                background: patternMenuOpen ? 'var(--bg-pill-active)' : 'var(--bg-pill)',
+                border: '1px solid var(--border-subtle)',
+                color: 'var(--text-secondary)',
+              }}
+              title="Arrange timeline tracks using Design System flow presets"
+              aria-label="Timeline flow presets"
+            >
+              <Wand2 size={10} />
+              <span>Patterns</span>
+              <ChevronDown size={10} />
+            </button>
+            {patternMenuOpen && (
+              <div
+                role="menu"
+                aria-label="Timeline flow presets menu"
+                className="absolute left-0 bottom-full mb-1.5 w-52 rounded-[9px] p-1.5 z-50 space-y-0.5"
+                style={{
+                  background: 'var(--bg-panel)',
+                  border: '1.5px solid var(--border-strong)',
+                  boxShadow: 'var(--shadow-panel)',
+                }}
+              >
+                {(
+                  [
+                    ['staircase', 'Staircase Flow', '0.45s cascading step stagger'],
+                    ['waterfall', 'Sequential Waterfall', 'Strict zero-overlap end-to-end chain'],
+                    ['parallel', 'Parallel Broadcast', 'Fire all component flows together'],
+                    ['roundtrip', 'Request ↔ Response', 'Pair each request then return response'],
+                    ['pyramid', 'Convergence Wave', 'Outward-to-peak staggered wave'],
+                  ] as Array<[TimelineFlowPattern, string, string]>
+                ).map(([pat, title, desc]) => (
+                  <button
+                    key={pat}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      applyTimelinePattern(pat);
+                      setPatternMenuOpen(false);
+                    }}
+                    className="w-full text-left px-2 py-1.5 rounded-[6px] hover:opacity-90"
+                    style={{ background: 'var(--bg-card)' }}
+                  >
+                    <div className="text-[11px] font-bold" style={{ color: 'var(--text-primary)' }}>
+                      {title}
+                    </div>
+                    <div className="text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+                      {desc}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
           {activeClipDrag && (
             <span
               data-testid="clip-timing-readout"
@@ -635,16 +718,60 @@ export const AnimationTimeline: React.FC = () => {
                 className="w-[175px] sm:w-[225px] flex-shrink-0 border-r divide-y"
                 style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-sidebar)' }}
               >
-                {tracks.map((tr, i) => {
+                {tracks.map((tr) => {
                   const isSel = selectedConnectionId === tr.connId;
                   const isEditingTrack =
                     renamingTarget?.kind === 'track' &&
                     renamingTarget.id === tr.connId &&
                     renamingTarget.flowRole === tr.role &&
                     renamingTarget.flowId === tr.flowId;
+                  const isDragging = dragTrackKey === tr.trackKey;
+                  const isDropBefore =
+                    dropTarget?.key === tr.trackKey && dropTarget.placement === 'before';
+                  const isDropAfter =
+                    dropTarget?.key === tr.trackKey && dropTarget.placement === 'after';
                   return (
                     <div
-                      key={`${tr.connId}_${tr.role}_${tr.flowId}_hdr_${i}`}
+                      key={`${tr.trackKey}_hdr`}
+                      data-track-row={tr.trackKey}
+                      draggable={!isEditingTrack}
+                      onDragStart={(e) => {
+                        if (isEditingTrack) return;
+                        e.dataTransfer.setData('text/nexus-track-key', tr.trackKey);
+                        e.dataTransfer.effectAllowed = 'move';
+                        setDragTrackKey(tr.trackKey);
+                      }}
+                      onDragOver={(e) => {
+                        if (!dragTrackKey && !e.dataTransfer.types.includes('text/nexus-track-key')) {
+                          return;
+                        }
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const cy = Number.isFinite(e.clientY) ? e.clientY : rect.top;
+                        const placement = cy <= rect.top + rect.height / 2 ? 'before' : 'after';
+                        setDropTarget({ key: tr.trackKey, placement });
+                      }}
+                      onDragLeave={() => {
+                        if (dropTarget?.key === tr.trackKey) setDropTarget(null);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        const fromKey =
+                          e.dataTransfer.getData('text/nexus-track-key') || dragTrackKey;
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const cy = Number.isFinite(e.clientY) ? e.clientY : rect.top;
+                        const placement = cy <= rect.top + rect.height / 2 ? 'before' : 'after';
+                        if (fromKey && fromKey !== tr.trackKey) {
+                          reorderTimelineTracks(fromKey, tr.trackKey, placement);
+                        }
+                        setDragTrackKey(null);
+                        setDropTarget(null);
+                      }}
+                      onDragEnd={() => {
+                        setDragTrackKey(null);
+                        setDropTarget(null);
+                      }}
                       onClick={() => selectConnection(tr.connId)}
                       onDoubleClick={(e) => {
                         e.stopPropagation();
@@ -656,13 +783,26 @@ export const AnimationTimeline: React.FC = () => {
                           flowId: tr.flowId,
                         });
                       }}
-                      className="h-7 px-2.5 flex items-center gap-1.5 cursor-pointer select-none truncate"
+                      className="group h-7 px-1.5 flex items-center gap-1 cursor-pointer select-none truncate"
                       style={{
                         background: isSel ? 'var(--bg-pill-active)' : 'transparent',
                         borderColor: 'var(--border-subtle)',
+                        opacity: isDragging ? 0.5 : 1,
+                        boxShadow: isDropBefore
+                          ? 'inset 0 2px 0 var(--accent-primary)'
+                          : isDropAfter
+                          ? 'inset 0 -2px 0 var(--accent-primary)'
+                          : undefined,
                       }}
-                      title={`${tr.connLabel} — Click to inspect, double-click to rename`}
+                      title={`${tr.connLabel} — Drag grip to reorder layer · Click to inspect · Double-click to rename`}
                     >
+                      <span
+                        className="opacity-35 group-hover:opacity-90 cursor-grab active:cursor-grabbing flex-shrink-0"
+                        style={{ color: 'var(--text-muted)' }}
+                        aria-hidden="true"
+                      >
+                        <GripVertical size={11} />
+                      </span>
                       <span
                         className="w-2 h-2 rounded-full flex-shrink-0"
                         style={{ background: tr.color }}

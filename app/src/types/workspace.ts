@@ -437,6 +437,12 @@ export type TransformMode =
 
 export type LabelDisplayMode = 'all' | 'nodes' | 'selected' | 'none';
 export type SceneDimension = '3d' | '2d';
+export type TimelineFlowPattern =
+  | 'staircase'
+  | 'waterfall'
+  | 'parallel'
+  | 'roundtrip'
+  | 'pyramid';
 
 export interface Scene3DSnapshot {
   nodes: Record<string, { position: Vec3; rotation: Vec3; scale: Vec3 }>;
@@ -463,6 +469,7 @@ export interface WorkspaceScene {
   defaultNodeLabelSize?: number;
   defaultPathTitleSize?: number;
   stopMarkers?: number[];
+  timelineTrackOrder?: string[];
   globalPlayOnce?: boolean;
   globalAnimationMode?: 'individual' | 'once';
 }

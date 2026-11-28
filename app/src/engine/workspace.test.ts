@@ -23,7 +23,7 @@ import {
   recoverProjectsFromRaw,
   useWorkspaceStore,
 } from '../store/useWorkspaceStore';
-import { buildAuthFlowTemplateScene } from '../schema/templates';
+import { buildAuthFlowTemplateScene, DESIGN_SYSTEM_TEMPLATES } from '../schema/templates';
 import {
   applyEasing,
   buildConnectionPath,
@@ -32,6 +32,7 @@ import {
   findClosestPortId,
   getEffectiveFlowDelay,
   getEffectiveFlowDuration,
+  getOrderedSceneTrackRefs,
   getPortWorldPosition,
   resolveNodeAnimClock,
 } from './pathGeometry';
@@ -1075,5 +1076,72 @@ describe('NEXUS 3D Workspace Engine & Store', () => {
     expect(restoredSrv.rotation[0]).toBeCloseTo(0.25, 4);
     expect(restoredSrv.rotation[2]).toBeCloseTo(-0.15, 4);
     expect(sc.connections[0].pathHeight).toBeCloseTo(1.4, 4);
+  });
+
+  it('TIMELINE LAYER REORDER, STAIRCASE FLOW & DESIGN SYSTEM TEMPLATES: reorders tracks with undo, cascades flows, and validates all 6 templates', () => {
+    const store = useWorkspaceStore.getState();
+    const a = store.addNode('user_group', [-4, 0, 0]);
+    const b = store.addNode('api_gateway', [0, 0, 0]);
+    const c = store.addNode('postgresql', [4, 0, 0]);
+    store.startConnecting(a.id, 'east');
+    const conn1 = store.completeConnection(b.id, 'west')!;
+    store.updateConnection(conn1.id, { bidirectional: false });
+    store.startConnecting(b.id, 'east');
+    const conn2 = store.completeConnection(c.id, 'west')!;
+    store.updateConnection(conn2.id, { bidirectional: false });
+
+    const beforeRefs = getOrderedSceneTrackRefs(useWorkspaceStore.getState().getActiveScene());
+    expect(beforeRefs.map((r) => r.connId)).toEqual([conn1.id, conn2.id]);
+
+    // Drag/reorder track 2 before track 1 -> persisted & undoable
+    store.reorderTimelineTracks(beforeRefs[1].key, beforeRefs[0].key, 'before');
+    let afterRefs = getOrderedSceneTrackRefs(useWorkspaceStore.getState().getActiveScene());
+    expect(afterRefs.map((r) => r.connId)).toEqual([conn2.id, conn1.id]);
+
+    store.undo();
+    afterRefs = getOrderedSceneTrackRefs(useWorkspaceStore.getState().getActiveScene());
+    expect(afterRefs.map((r) => r.connId)).toEqual([conn1.id, conn2.id]);
+
+    store.redo();
+    afterRefs = getOrderedSceneTrackRefs(useWorkspaceStore.getState().getActiveScene());
+    expect(afterRefs.map((r) => r.connId)).toEqual([conn2.id, conn1.id]);
+
+    // Staircase flow cascades delays monotonically following ordered timeline tracks
+    store.applyTimelinePattern('staircase');
+    afterRefs = getOrderedSceneTrackRefs(useWorkspaceStore.getState().getActiveScene());
+    expect(afterRefs[0].flow.delay).toBe(0);
+    expect(afterRefs[1].flow.delay).toBeGreaterThan(afterRefs[0].flow.delay);
+
+    // Parallel broadcast sets all track delays to 0
+    store.applyTimelinePattern('parallel');
+    afterRefs = getOrderedSceneTrackRefs(useWorkspaceStore.getState().getActiveScene());
+    expect(afterRefs.every((r) => r.flow.delay === 0)).toBe(true);
+
+    // Waterfall chains strictly end-to-end without overlap
+    store.applyTimelinePattern('waterfall');
+    afterRefs = getOrderedSceneTrackRefs(useWorkspaceStore.getState().getActiveScene());
+    expect(afterRefs[1].flow.delay).toBeCloseTo(getEffectiveFlowDuration(afterRefs[0].flow), 1);
+
+    // All 6 Design System Starters load cleanly with valid schemas, ports & 2D conversion round-trips
+    expect(DESIGN_SYSTEM_TEMPLATES.length).toBeGreaterThanOrEqual(6);
+    for (const tpl of DESIGN_SYSTEM_TEMPLATES) {
+      store.loadDesignTemplate(tpl.id, true);
+      const sc = useWorkspaceStore.getState().getActiveScene();
+      expect(sc.nodes.length).toBeGreaterThanOrEqual(5);
+      expect(sc.connections.length).toBeGreaterThanOrEqual(5);
+      for (const n of sc.nodes) {
+        expect(COMPONENT_SCHEMAS[n.type]).toBeDefined();
+      }
+      for (const conn of sc.connections) {
+        const src = sc.nodes.find((n) => n.id === conn.sourceId);
+        const dst = sc.nodes.find((n) => n.id === conn.targetId);
+        expect(src?.ports.some((p) => p.id === conn.sourcePortId)).toBe(true);
+        expect(dst?.ports.some((p) => p.id === conn.targetPortId)).toBe(true);
+      }
+      store.convertSceneTo2D();
+      expect(useWorkspaceStore.getState().getActiveScene().dimension).toBe('2d');
+      store.convertSceneTo3D();
+      expect(useWorkspaceStore.getState().getActiveScene().dimension).toBe('3d');
+    }
   });
 });

@@ -15,6 +15,7 @@ import {
   User,
 } from 'lucide-react';
 import { CATEGORY_META, getSchemasByCategory } from '../../schema/componentRegistry';
+import { DESIGN_SYSTEM_TEMPLATES } from '../../schema/templates';
 import { ComponentCategory, ComponentType } from '../../types/workspace';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import { LayersPanel } from './LayersPanel';
@@ -57,6 +58,7 @@ export const LeftComponentLibrary: React.FC<LeftComponentLibraryProps> = ({
     database: false,
     custom: false,
     templates: false,
+    tryFlows: true,
     outliner: false,
   });
 
@@ -64,6 +66,7 @@ export const LeftComponentLibrary: React.FC<LeftComponentLibraryProps> = ({
   const activeProject = useWorkspaceStore((s) => s.getActiveProject());
   const activeScene = useWorkspaceStore((s) => s.getActiveScene());
   const deleteTemplate = useWorkspaceStore((s) => s.deleteTemplate);
+  const loadDesignTemplate = useWorkspaceStore((s) => s.loadDesignTemplate);
   const leftSidebarTab = useWorkspaceStore((s) => s.leftSidebarTab);
   const setLeftSidebarTab = useWorkspaceStore((s) => s.setLeftSidebarTab);
 
@@ -314,6 +317,74 @@ export const LeftComponentLibrary: React.FC<LeftComponentLibraryProps> = ({
                   </div>
                 ))
               )}
+            </div>
+          )}
+        </section>
+
+        {/* Try Default Design System Flows */}
+        <section className="pt-1">
+          <button
+            onClick={() => toggleCategory('tryFlows')}
+            className="w-full flex items-center justify-between px-1.5 py-1.5 rounded-[7px] text-left"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {openCategories.tryFlows ? (
+                <ChevronDown size={13} style={{ color: 'var(--text-muted)' }} />
+              ) : (
+                <ChevronRight size={13} style={{ color: 'var(--text-muted)' }} />
+              )}
+              <Sparkles size={14} style={{ color: '#38bdf8' }} />
+              <span className="text-[12.5px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                Try Default Flows
+              </span>
+            </div>
+            <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              {DESIGN_SYSTEM_TEMPLATES.length}
+            </span>
+          </button>
+
+          {openCategories.tryFlows && (
+            <div className="pl-3 pr-0.5 py-1 space-y-1">
+              {DESIGN_SYSTEM_TEMPLATES.map((tpl) => (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  onClick={() => {
+                    loadDesignTemplate(tpl.id, true);
+                    onItemSpawned?.();
+                  }}
+                  title={`${tpl.shortDesc} — Click to open starter flow`}
+                  className="w-full flex flex-col gap-0.5 px-2 py-1.5 rounded-[7px] text-left hover:opacity-95 transition-opacity"
+                  style={{
+                    background: 'var(--bg-card)',
+                    border: '1px solid var(--border-subtle)',
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className="w-2 h-2 rounded-full flex-shrink-0"
+                        style={{ backgroundColor: tpl.accentColor }}
+                      />
+                      <span
+                        className="text-[11.5px] font-semibold truncate"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        {tpl.name}
+                      </span>
+                    </span>
+                    <span
+                      className="text-[9px] font-bold px-1 rounded flex-shrink-0"
+                      style={{ background: 'var(--bg-accent-soft)', color: 'var(--accent-secondary)' }}
+                    >
+                      {tpl.tag}
+                    </span>
+                  </div>
+                  <span className="text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>
+                    {tpl.shortDesc}
+                  </span>
+                </button>
+              ))}
             </div>
           )}
         </section>

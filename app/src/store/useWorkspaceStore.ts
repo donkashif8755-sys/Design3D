@@ -15,6 +15,7 @@ import {
   SceneGroup,
   SceneNode,
   TextStyle,
+  TimelineFlowPattern,
   TransformMode,
   Vec3,
   WorkspaceConnection,
@@ -22,8 +23,9 @@ import {
   WorkspaceScene,
 } from '../types/workspace';
 import { COMPONENT_SCHEMAS } from '../schema/componentRegistry';
-import { buildAuthFlowTemplateScene } from '../schema/templates';
+import { DESIGN_SYSTEM_TEMPLATES, buildAuthFlowTemplateScene } from '../schema/templates';
 import { computeAutoArrangedScene, getActiveViewport } from '../engine/labelLayout';
+import { getEffectiveFlowDuration, getOrderedSceneTrackRefs } from '../engine/pathGeometry';
 import type * as THREE from 'three';
 
 export const STORAGE_KEY = 'nexus_3d_workspace_projects_v1';
@@ -571,6 +573,13 @@ const normalizeScene = (raw: unknown): WorkspaceScene | null => {
     stopMarkers: Array.isArray(raw.stopMarkers)
       ? (raw.stopMarkers as unknown[]).filter((v): v is number => typeof v === 'number' && v > 0)
       : [],
+    ...(Array.isArray(raw.timelineTrackOrder)
+      ? {
+          timelineTrackOrder: (raw.timelineTrackOrder as unknown[]).filter(
+            (k): k is string => typeof k === 'string'
+          ),
+        }
+      : {}),
     globalPlayOnce: globalMode === 'once',
     globalAnimationMode: globalMode,
   };
@@ -804,6 +813,7 @@ interface HistorySnapshot {
   connections: WorkspaceConnection[];
   groups: SceneGroup[];
   layerOrder?: string[];
+  timelineTrackOrder?: string[];
   showLabels?: boolean;
   labelDisplayMode?: LabelDisplayMode;
   defaultNodeLabelSize?: number;
@@ -914,6 +924,13 @@ export interface WorkspaceStoreState {
   importProjectJSON: (json: string) => { ok: boolean; error?: string };
   clearActiveScene: () => void;
   loadAuthFlowTemplate: (inNewScene?: boolean) => void;
+  loadDesignTemplate: (templateId: string, inNewScene?: boolean) => void;
+  reorderTimelineTracks: (
+    fromKey: string,
+    toKey: string,
+    placement?: 'before' | 'after'
+  ) => void;
+  applyTimelinePattern: (pattern: TimelineFlowPattern) => void;
 
   // Scene Settings
   updateSceneSettings: (
@@ -1126,6 +1143,7 @@ const cloneSceneWithFreshIds = (target: WorkspaceScene): WorkspaceScene => {
       extraAnimations: c.extraAnimations.map((ex) => ({ ...ex, id: uid('flow') })),
     })),
     layerOrder: cloned.layerOrder?.map((id) => groupIdMap.get(id) ?? nodeIdMap.get(id) ?? id),
+    timelineTrackOrder: undefined,
   };
 };
 
@@ -1158,6 +1176,9 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
             connections: structuredClone(currentScene.connections),
             groups: structuredClone(currentScene.groups),
             layerOrder: currentScene.layerOrder ? [...currentScene.layerOrder] : undefined,
+            timelineTrackOrder: currentScene.timelineTrackOrder
+              ? [...currentScene.timelineTrackOrder]
+              : undefined,
             showLabels: currentScene.showLabels,
             labelDisplayMode: currentScene.labelDisplayMode,
             defaultNodeLabelSize: currentScene.defaultNodeLabelSize,
@@ -1543,8 +1564,22 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
       set({ ...TRANSIENT_RESET, loopPlayback: true, currentTime: 0, totalElapsedTime: 0 });
     },
 
-    loadAuthFlowTemplate: (inNewScene = false) => {
-      const tpl = buildAuthFlowTemplateScene('Auth Flow Template');
+    loadDesignTemplate: (templateId, inNewScene = true) => {
+      const meta =
+        DESIGN_SYSTEM_TEMPLATES.find((t) => t.id === templateId) ?? DESIGN_SYSTEM_TEMPLATES[0];
+      const tpl = meta.build(meta.name);
+      // Compute appropriate timeline duration to encompass all template tracks
+      const maxEnd = tpl.connections.reduce((mx, c) => {
+        const reqEnd = c.request.delay + getEffectiveFlowDuration(c.request);
+        const resEnd =
+          c.bidirectional && c.response.enabled
+            ? Math.max(c.response.delay, c.animateResponseAfterRequest ? reqEnd : 0) +
+              getEffectiveFlowDuration(c.response)
+            : 0;
+        return Math.max(mx, reqEnd, resEnd);
+      }, 6);
+      const nextDuration = Math.max(6, Math.min(120, Math.ceil(maxEnd)));
+
       if (inNewScene) {
         const state = get();
         const proj = state.getActiveProject();
@@ -1562,6 +1597,10 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         set({
           projects: nextProjects,
           ...TRANSIENT_RESET,
+          timelineDuration: nextDuration,
+          currentTime: 0,
+          totalElapsedTime: 0,
+          loopPlayback: true,
           past: [],
           future: [],
           lastSavedAt: Date.now(),
@@ -1570,20 +1609,135 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         });
         return;
       }
+
       mutateActiveScene(
         (s) => ({
           ...s,
+          name: tpl.name,
+          dimension: '3d',
+          saved3DLayout: undefined,
           nodes: tpl.nodes,
           connections: tpl.connections,
           groups: tpl.groups,
           layerOrder: tpl.layerOrder,
+          timelineTrackOrder: tpl.nodes.length ? undefined : s.timelineTrackOrder,
+          stopMarkers: [],
         }),
         true
       );
       set({
         ...TRANSIENT_RESET,
+        timelineDuration: nextDuration,
+        currentTime: 0,
+        totalElapsedTime: 0,
+        loopPlayback: true,
         cameraCommand: { type: 'fit', nonce: nextCameraNonce++ },
       });
+    },
+
+    loadAuthFlowTemplate: (inNewScene = false) => {
+      get().loadDesignTemplate('auth_flow', inNewScene);
+    },
+
+    reorderTimelineTracks: (fromKey, toKey, placement = 'before') => {
+      if (!fromKey || !toKey || fromKey === toKey) return;
+      mutateActiveScene((s) => {
+        const refs = getOrderedSceneTrackRefs(s);
+        const keys = refs.map((r) => r.key);
+        const fromIdx = keys.indexOf(fromKey);
+        const toIdx = keys.indexOf(toKey);
+        if (fromIdx === -1 || toIdx === -1) return s;
+        const [moved] = keys.splice(fromIdx, 1);
+        const nextTargetIdx = keys.indexOf(toKey);
+        const insertAt = placement === 'after' ? nextTargetIdx + 1 : nextTargetIdx;
+        keys.splice(insertAt, 0, moved);
+        return { ...s, timelineTrackOrder: keys };
+      }, true);
+    },
+
+    applyTimelinePattern: (pattern) => {
+      let maxRequiredDuration = get().timelineDuration;
+      mutateActiveScene((s) => {
+        const refs = getOrderedSceneTrackRefs(s);
+        if (refs.length === 0) return s;
+
+        const delayByTrackKey = new Map<string, number>();
+        const connAnimAfterPatch = new Map<string, boolean>();
+        const n = refs.length;
+        let waterfallCursor = 0;
+
+        refs.forEach((ref, i) => {
+          const effDur = getEffectiveFlowDuration(ref.flow);
+          let nextDelay = 0;
+          if (pattern === 'staircase') {
+            nextDelay = Number((i * 0.45).toFixed(1));
+            connAnimAfterPatch.set(ref.connId, false);
+          } else if (pattern === 'waterfall') {
+            nextDelay = Number(waterfallCursor.toFixed(1));
+            waterfallCursor += effDur;
+            connAnimAfterPatch.set(ref.connId, false);
+          } else if (pattern === 'parallel') {
+            nextDelay = 0;
+            connAnimAfterPatch.set(ref.connId, false);
+          } else if (pattern === 'roundtrip') {
+            if (ref.role === 'request') {
+              nextDelay = Number((i * 0.35).toFixed(1));
+            } else if (ref.role === 'response') {
+              const reqEff = getEffectiveFlowDuration(ref.conn.request);
+              nextDelay = Number((i * 0.35 + reqEff).toFixed(1));
+              connAnimAfterPatch.set(ref.connId, true);
+            } else {
+              nextDelay = Number((i * 0.35).toFixed(1));
+            }
+          } else if (pattern === 'pyramid') {
+            const mid = (n - 1) / 2;
+            const distFromPeak = Math.abs(i - mid);
+            nextDelay = Number(((mid - distFromPeak) * 0.45).toFixed(1));
+            connAnimAfterPatch.set(ref.connId, false);
+          }
+          delayByTrackKey.set(ref.key, Math.min(120, Math.max(0, nextDelay)));
+          const endAt = nextDelay + effDur;
+          if (endAt > maxRequiredDuration) {
+            maxRequiredDuration = Math.min(120, Math.ceil(endAt));
+          }
+        });
+
+        const nextConns = s.connections.map((c) => {
+          const reqKey = `${c.id}:request:${c.request.id}`;
+          const resKey = `${c.id}:response:${c.response.id}`;
+          const nextReq = delayByTrackKey.has(reqKey)
+            ? { ...c.request, delay: delayByTrackKey.get(reqKey)! }
+            : c.request;
+          const nextRes = delayByTrackKey.has(resKey)
+            ? { ...c.response, delay: delayByTrackKey.get(resKey)! }
+            : c.response;
+          const nextExtras = c.extraAnimations.map((ex) => {
+            const exKey = `${c.id}:extra:${ex.id}`;
+            return delayByTrackKey.has(exKey)
+              ? { ...ex, delay: delayByTrackKey.get(exKey)! }
+              : ex;
+          });
+          const seqFlag = connAnimAfterPatch.has(c.id)
+            ? connAnimAfterPatch.get(c.id)!
+            : c.animateResponseAfterRequest;
+          return {
+            ...c,
+            animateResponseAfterRequest: seqFlag,
+            request: nextReq,
+            response: nextRes,
+            extraAnimations: nextExtras,
+          };
+        });
+
+        return {
+          ...s,
+          connections: nextConns,
+        };
+      }, true);
+
+      if (maxRequiredDuration > get().timelineDuration) {
+        set({ timelineDuration: maxRequiredDuration });
+      }
     },
 
     updateSceneSettings: (patch, recordHistory = false) => {
@@ -3229,6 +3383,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         connections: structuredClone(scene.connections),
         groups: structuredClone(scene.groups),
         layerOrder: scene.layerOrder ? [...scene.layerOrder] : undefined,
+        timelineTrackOrder: scene.timelineTrackOrder ? [...scene.timelineTrackOrder] : undefined,
         showLabels: scene.showLabels,
         labelDisplayMode: scene.labelDisplayMode,
         defaultNodeLabelSize: scene.defaultNodeLabelSize,
@@ -3247,6 +3402,9 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         connections: structuredClone(currentScene.connections),
         groups: structuredClone(currentScene.groups),
         layerOrder: currentScene.layerOrder ? [...currentScene.layerOrder] : undefined,
+        timelineTrackOrder: currentScene.timelineTrackOrder
+          ? [...currentScene.timelineTrackOrder]
+          : undefined,
         showLabels: currentScene.showLabels,
         labelDisplayMode: currentScene.labelDisplayMode,
         defaultNodeLabelSize: currentScene.defaultNodeLabelSize,
@@ -3259,6 +3417,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         connections: previous.connections,
         groups: previous.groups,
         layerOrder: previous.layerOrder,
+        timelineTrackOrder: previous.timelineTrackOrder,
         ...(previous.showLabels !== undefined ? { showLabels: previous.showLabels } : {}),
         ...(previous.labelDisplayMode !== undefined
           ? { labelDisplayMode: previous.labelDisplayMode }
@@ -3299,6 +3458,9 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         connections: structuredClone(currentScene.connections),
         groups: structuredClone(currentScene.groups),
         layerOrder: currentScene.layerOrder ? [...currentScene.layerOrder] : undefined,
+        timelineTrackOrder: currentScene.timelineTrackOrder
+          ? [...currentScene.timelineTrackOrder]
+          : undefined,
         showLabels: currentScene.showLabels,
         labelDisplayMode: currentScene.labelDisplayMode,
         defaultNodeLabelSize: currentScene.defaultNodeLabelSize,
@@ -3311,6 +3473,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         connections: nextSnap.connections,
         groups: nextSnap.groups,
         layerOrder: nextSnap.layerOrder,
+        timelineTrackOrder: nextSnap.timelineTrackOrder,
         ...(nextSnap.showLabels !== undefined ? { showLabels: nextSnap.showLabels } : {}),
         ...(nextSnap.labelDisplayMode !== undefined
           ? { labelDisplayMode: nextSnap.labelDisplayMode }

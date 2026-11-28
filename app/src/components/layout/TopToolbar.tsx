@@ -30,6 +30,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
+import { DESIGN_SYSTEM_TEMPLATES } from '../../schema/templates';
 import { CameraPreset, LabelDisplayMode, TransformMode } from '../../types/workspace';
 import { InlineTextEditor } from '../common/InlineTextEditor';
 import { getEffectiveLabelMode } from '../../engine/labelLayout';
@@ -102,7 +103,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   const switchProject = useWorkspaceStore((s) => s.switchProject);
   const createScene = useWorkspaceStore((s) => s.createScene);
   const duplicateScene = useWorkspaceStore((s) => s.duplicateScene);
-  const loadAuthFlowTemplate = useWorkspaceStore((s) => s.loadAuthFlowTemplate);
+  const loadDesignTemplate = useWorkspaceStore((s) => s.loadDesignTemplate);
   const switchScene = useWorkspaceStore((s) => s.switchScene);
   const deleteScene = useWorkspaceStore((s) => s.deleteScene);
   const updateSceneSettings = useWorkspaceStore((s) => s.updateSceneSettings);
@@ -419,20 +420,44 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                   <CopyPlus size={11} /> Duplicate
                 </button>
               </div>
-              <button
-                onClick={() => {
-                  loadAuthFlowTemplate(true);
-                  setSceneMenuOpen(false);
-                }}
-                className="w-full flex items-center justify-center gap-1 py-1.5 rounded text-[11px] font-bold"
-                style={{
-                  background: 'var(--bg-pill-active)',
-                  border: '1px solid var(--border-accent)',
-                  color: 'var(--text-primary)',
-                }}
-              >
-                + New Auth Flow Template
-              </button>
+              <div className="pt-1.5 mt-1 border-t space-y-1" style={{ borderColor: 'var(--border-subtle)' }}>
+                <div className="text-[10px] font-bold uppercase" style={{ color: 'var(--text-muted)' }}>
+                  Try Design System Flows
+                </div>
+                <div className="max-h-44 overflow-y-auto space-y-1 pr-0.5">
+                  {DESIGN_SYSTEM_TEMPLATES.map((tpl) => (
+                    <button
+                      key={tpl.id}
+                      onClick={() => {
+                        loadDesignTemplate(tpl.id, true);
+                        setSceneMenuOpen(false);
+                      }}
+                      className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded text-left hover:opacity-90"
+                      style={{
+                        background: 'var(--bg-card)',
+                        border: '1px solid var(--border-subtle)',
+                      }}
+                      title={tpl.shortDesc}
+                    >
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className="w-2 h-2 rounded-full flex-shrink-0"
+                          style={{ background: tpl.accentColor }}
+                        />
+                        <span className="text-[11px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                          {tpl.name}
+                        </span>
+                      </span>
+                      <span
+                        className="text-[9px] font-bold px-1 rounded flex-shrink-0"
+                        style={{ background: 'var(--bg-accent-soft)', color: 'var(--accent-secondary)' }}
+                      >
+                        {tpl.tag}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
           )}
         </div>

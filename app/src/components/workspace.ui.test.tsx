@@ -8,6 +8,7 @@ import { RightInspector } from './inspector/RightInspector';
 import { ComponentInspector } from './inspector/ComponentInspector';
 import { ConnectionInspector } from './inspector/ConnectionInspector';
 import { TopToolbar } from './layout/TopToolbar';
+import { LeftComponentLibrary } from './layout/LeftComponentLibrary';
 import { Canvas2DView } from './scene/Canvas2DView';
 import { CommandSearchModal } from './layout/CommandSearchModal';
 import { AnimationTimeline } from './timeline/AnimationTimeline';
@@ -531,5 +532,59 @@ describe('NEXUS 3D UI Component Verification (jsdom + RTL)', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Convert to 3D' }));
     expect(useWorkspaceStore.getState().getActiveScene().dimension).toBe('3d');
+  });
+
+  it('TIMELINE LAYER DRAG, STAIRCASE FLOW & TRY DEFAULT FLOWS: loads starter templates, cascades staircase flows, and reorders timeline layers via drag/drop', () => {
+    render(
+      <>
+        <LeftComponentLibrary />
+        <AnimationTimeline />
+      </>
+    );
+
+    // Try Default Flows exposes rich design system starters in left sidebar
+    expect(screen.getByText('Microservices API Gateway')).toBeTruthy();
+    expect(screen.getByText('AI RAG Agent Pipeline')).toBeTruthy();
+    expect(screen.getByText('Event-Driven Kafka Pipeline')).toBeTruthy();
+
+    fireEvent.click(screen.getByText('Microservices API Gateway'));
+    const loadedScene = useWorkspaceStore.getState().getActiveScene();
+    expect(loadedScene.name).toBe('Microservices API Gateway');
+    expect(loadedScene.nodes.length).toBeGreaterThanOrEqual(7);
+
+    // Click Staircase button -> applies monotonic cascading step stagger across active tracks
+    fireEvent.click(screen.getByRole('button', { name: 'Apply Staircase Flow' }));
+    const connsAfterStaircase = useWorkspaceStore.getState().getActiveScene().connections;
+    expect(connsAfterStaircase[0].request.delay).toBe(0);
+    expect(connsAfterStaircase[1].request.delay).toBeGreaterThan(0);
+
+    // Reorder timeline track rows via HTML5 drag/drop
+    const trackRowsBefore = Array.from(document.querySelectorAll('[data-track-row]'));
+    expect(trackRowsBefore.length).toBeGreaterThanOrEqual(3);
+    const key0 = trackRowsBefore[0].getAttribute('data-track-row')!;
+    const key2 = trackRowsBefore[2].getAttribute('data-track-row')!;
+    const dtStore: Record<string, string> = {};
+    fireEvent.dragStart(trackRowsBefore[2], {
+      dataTransfer: {
+        setData: (k: string, v: string) => {
+          dtStore[k] = v;
+        },
+        getData: (k: string) => dtStore[k] ?? '',
+        types: ['text/nexus-track-key'],
+        effectAllowed: 'move',
+      },
+    });
+    fireEvent.dragOver(trackRowsBefore[0], {
+      clientY: 0,
+      dataTransfer: { types: ['text/nexus-track-key'], dropEffect: 'move' },
+    });
+    fireEvent.drop(trackRowsBefore[0], {
+      clientY: 0,
+      dataTransfer: { getData: (k: string) => dtStore[k] ?? key2 },
+    });
+
+    const trackRowsAfter = Array.from(document.querySelectorAll('[data-track-row]'));
+    expect(trackRowsAfter[0].getAttribute('data-track-row')).toBe(key2);
+    expect(trackRowsAfter[1].getAttribute('data-track-row')).toBe(key0);
   });
 });

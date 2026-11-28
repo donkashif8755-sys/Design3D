@@ -6,6 +6,7 @@ import {
   SceneNode,
   Vec3,
   WorkspaceConnection,
+  WorkspaceScene,
 } from '../types/workspace';
 
 export function getPortWorldPosition(node: SceneNode, portId: string): THREE.Vector3 {
@@ -311,4 +312,70 @@ export function resolveNodeAnimClock(
   }
   // Once: animate across one timeline cycle and settle cleanly until Stop/Reset/Scrub
   return Math.min(totalElapsedTime, Math.max(1, timelineDuration));
+}
+
+export interface OrderedTrackRef {
+  key: string;
+  connId: string;
+  connLabel: string;
+  role: 'request' | 'response' | 'extra';
+  flow: FlowConfig;
+  conn: WorkspaceConnection;
+}
+
+/**
+ * Returns active timeline tracks sorted by the scene's `timelineTrackOrder`
+ * (falling back to natural connection order for any newly added tracks).
+ */
+export function getOrderedSceneTrackRefs(scene: WorkspaceScene): OrderedTrackRef[] {
+  const raw: OrderedTrackRef[] = [];
+  for (const c of scene.connections) {
+    if (!c.enabled) continue;
+    if (c.request.enabled) {
+      raw.push({
+        key: `${c.id}:request:${c.request.id}`,
+        connId: c.id,
+        connLabel: c.label,
+        role: 'request',
+        flow: c.request,
+        conn: c,
+      });
+    }
+    if (c.bidirectional && c.response.enabled) {
+      raw.push({
+        key: `${c.id}:response:${c.response.id}`,
+        connId: c.id,
+        connLabel: c.label,
+        role: 'response',
+        flow: c.response,
+        conn: c,
+      });
+    }
+    for (const ex of c.extraAnimations) {
+      if (ex.enabled) {
+        raw.push({
+          key: `${c.id}:extra:${ex.id}`,
+          connId: c.id,
+          connLabel: c.label,
+          role: 'extra',
+          flow: ex,
+          conn: c,
+        });
+      }
+    }
+  }
+  const order = scene.timelineTrackOrder;
+  if (!order || order.length === 0) return raw;
+  const rank = new Map(order.map((k, idx) => [k, idx]));
+  return raw
+    .map((item, naturalIdx) => ({ item, naturalIdx }))
+    .sort((a, b) => {
+      const ra = rank.get(a.item.key);
+      const rb = rank.get(b.item.key);
+      if (ra !== undefined && rb !== undefined) return ra - rb;
+      if (ra !== undefined) return -1;
+      if (rb !== undefined) return 1;
+      return a.naturalIdx - b.naturalIdx;
+    })
+    .map((entry) => entry.item);
 }
