@@ -241,11 +241,11 @@ export function resolveFlowShouldRepeat(
   flow: Pick<FlowConfig, 'loop' | 'playMode'>,
   globalLoopPlayback: boolean
 ): boolean {
-  if (flow.playMode === 'once') return false;
-  if (flow.playMode === 'repeat') return true;
-  // Legacy `loop: false` without explicit `playMode` still means once
-  if (!flow.loop) return false;
-  return globalLoopPlayback;
+  // Global "Once" overrides all flows to animate once without altering their saved individual config
+  if (!globalLoopPlayback) return false;
+  // Global "Individual" uses each flow's saved configuration
+  if (flow.playMode === 'once' || !flow.loop) return false;
+  return true;
 }
 
 /**
@@ -303,11 +303,12 @@ export function resolveNodeAnimClock(
   timelineDuration: number,
   globalLoopPlayback: boolean
 ): number {
-  const mode = animationLoop ?? 'inherit';
-  const repeats = mode === 'repeat' || (mode === 'inherit' && globalLoopPlayback);
+  const savedMode = animationLoop ?? 'inherit';
+  // Global "Once" plays all components once while preserving saved individual `animationLoop`
+  const repeats = globalLoopPlayback && savedMode !== 'once';
   if (repeats) {
-    return globalLoopPlayback ? totalElapsedTime : currentTime;
+    return totalElapsedTime || currentTime;
   }
-  // Once: animate across one timeline cycle and settle at end until Stop/Reset/Scrub
+  // Once: animate across one timeline cycle and settle cleanly until Stop/Reset/Scrub
   return Math.min(totalElapsedTime, Math.max(1, timelineDuration));
 }

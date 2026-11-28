@@ -150,6 +150,7 @@ export const AnimationTimeline: React.FC = () => {
   const selectConnection = useWorkspaceStore((s) => s.selectConnection);
   const renamingTarget = useWorkspaceStore((s) => s.renamingTarget);
   const setRenamingTarget = useWorkspaceStore((s) => s.setRenamingTarget);
+  const renamePathTitle = useWorkspaceStore((s) => s.renamePathTitle);
   const updateConnectionFlow = useWorkspaceStore((s) => s.updateConnectionFlow);
   const pushHistorySnapshot = useWorkspaceStore((s) => s.pushHistorySnapshot);
 
@@ -173,13 +174,18 @@ export const AnimationTimeline: React.FC = () => {
     return activeScene.connections.flatMap((c) => {
       const list: SequencerTrack[] = [];
       if (c.enabled && c.request.enabled) {
+        const titleTxt = c.titleSettings?.text?.trim();
+        const flowName =
+          titleTxt && titleTxt !== 'Payload' && titleTxt === c.request.payloadLabel
+            ? titleTxt
+            : c.request.name;
         list.push({
           connId: c.id,
           connLabel: c.label,
           role: 'request',
           flowId: c.request.id,
           prefix: c.request.httpMethod ?? 'REQ',
-          flowName: c.request.name,
+          flowName,
           color: c.request.packetColor,
           delay: c.request.delay,
           duration: c.request.duration,
@@ -414,27 +420,6 @@ export const AnimationTimeline: React.FC = () => {
             <RotateCcw size={11} />
           </button>
 
-          {/* Unified Global Playback Mode (Repeat vs Play Once) */}
-          <button
-            type="button"
-            onClick={() => setLoopPlayback(!loopPlayback)}
-            className="flex items-center gap-1 px-2 py-1 rounded-[7px] text-[10px] font-bold"
-            style={{
-              background: !loopPlayback ? 'var(--bg-pill-active)' : 'var(--bg-pill)',
-              border: '1px solid var(--border-subtle)',
-              color: !loopPlayback ? 'var(--accent-secondary)' : 'var(--text-secondary)',
-            }}
-            title={
-              loopPlayback
-                ? 'Global Playback: Repeat repeatedly (click to switch to Play Once)'
-                : 'Global Playback: Play Once (click to switch to Repeat)'
-            }
-            aria-label={loopPlayback ? 'Global Repeat mode' : 'Global Play Once mode'}
-          >
-            {loopPlayback ? <Repeat size={11} /> : <Repeat1 size={11} />}
-            <span>{loopPlayback ? 'Repeat' : 'Once'}</span>
-          </button>
-
           {/* Toggle Temporary Stop Marker at current playhead (or clear/place) */}
           <button
             type="button"
@@ -478,6 +463,44 @@ export const AnimationTimeline: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2">
+          {/* Global Animation Mode on left side of Speed controls: Individual (default, keeps component settings) vs Global Once */}
+          <div
+            role="group"
+            aria-label="Global animation mode"
+            title="Individual (default): plays using each component's saved setting. Once: plays all animations once without erasing individual settings."
+            className="inline-flex items-center rounded-[7px] p-0.5 gap-0.5"
+            style={{ background: 'var(--bg-pill)', border: '1px solid var(--border-subtle)' }}
+          >
+            <button
+              type="button"
+              onClick={() => setLoopPlayback(true)}
+              className="flex items-center gap-1 px-2 py-0.5 rounded-[5px] text-[10px] font-bold transition-colors"
+              style={{
+                background: loopPlayback ? 'var(--bg-pill-active)' : 'transparent',
+                color: loopPlayback ? 'var(--accent-secondary)' : 'var(--text-muted)',
+              }}
+              aria-label="Global Individual animation mode"
+              aria-pressed={loopPlayback}
+            >
+              <Repeat size={10} />
+              <span>Individual</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setLoopPlayback(false)}
+              className="flex items-center gap-1 px-2 py-0.5 rounded-[5px] text-[10px] font-bold transition-colors"
+              style={{
+                background: !loopPlayback ? 'var(--bg-pill-active)' : 'transparent',
+                color: !loopPlayback ? 'var(--accent-secondary)' : 'var(--text-muted)',
+              }}
+              aria-label="Global Once animation mode"
+              aria-pressed={!loopPlayback}
+            >
+              <Repeat1 size={10} />
+              <span>Once</span>
+            </button>
+          </div>
+
           <div className="flex items-center gap-1">
             {[0.5, 1, 2, 4].map((spd) => (
               <button
@@ -668,7 +691,11 @@ export const AnimationTimeline: React.FC = () => {
                             })
                           }
                           onCommit={(nextVal) => {
-                            updateConnectionFlow(tr.connId, tr.role, tr.flowId, { name: nextVal }, true);
+                            if (tr.role === 'request') {
+                              renamePathTitle(tr.connId, nextVal);
+                            } else {
+                              updateConnectionFlow(tr.connId, tr.role, tr.flowId, { name: nextVal }, true);
+                            }
                             setRenamingTarget(null);
                           }}
                           onCancel={() => setRenamingTarget(null)}

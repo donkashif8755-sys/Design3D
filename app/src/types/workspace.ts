@@ -464,6 +464,7 @@ export interface WorkspaceScene {
   defaultPathTitleSize?: number;
   stopMarkers?: number[];
   globalPlayOnce?: boolean;
+  globalAnimationMode?: 'individual' | 'once';
 }
 
 export interface WorkspaceProject {

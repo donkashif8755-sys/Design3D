@@ -619,11 +619,15 @@ export function App() {
               border: '1px solid var(--border-subtle)',
               color: !loopPlayback ? 'var(--accent-secondary)' : 'var(--text-secondary)',
             }}
-            title={loopPlayback ? 'Global: Repeat (click for Once)' : 'Global: Play Once (click for Repeat)'}
-            aria-label={loopPlayback ? 'Global Repeat mode' : 'Global Play Once mode'}
+            title={
+              loopPlayback
+                ? 'Global: Individual (uses each component setting; click for Global Once)'
+                : 'Global: All Once (click for Individual per-component settings)'
+            }
+            aria-label={loopPlayback ? 'Global Individual animation mode' : 'Global Once animation mode'}
           >
             {loopPlayback ? <Repeat size={11} /> : <Repeat1 size={11} />}
-            <span>{loopPlayback ? 'Repeat' : 'Once'}</span>
+            <span>{loopPlayback ? 'Individual' : 'Once'}</span>
           </button>
 
           <div className="w-[1px] h-4 mx-0.5" style={{ background: 'var(--border-subtle)' }} />

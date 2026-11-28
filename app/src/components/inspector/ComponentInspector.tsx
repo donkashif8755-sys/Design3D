@@ -88,6 +88,7 @@ export const ComponentInspector: React.FC<{ node: SceneNode }> = ({ node }) => {
   const colorSession = useUndoEditSession();
 
   const activeScene = useWorkspaceStore((s) => s.getActiveScene());
+  const loopPlayback = useWorkspaceStore((s) => s.loopPlayback);
   const updateNode = useWorkspaceStore((s) => s.updateNode);
   const updateNodeConfig = useWorkspaceStore((s) => s.updateNodeConfig);
   const renameNode = useWorkspaceStore((s) => s.renameNode);
@@ -489,35 +490,46 @@ export const ComponentInspector: React.FC<{ node: SceneNode }> = ({ node }) => {
           />
         </FieldRow>
         <FieldRow label="Animation Playback">
-          <div
-            className="inline-flex rounded-[6px] p-0.5 gap-0.5"
-            style={{ background: 'var(--bg-input)', border: '1px solid var(--border-subtle)' }}
-            role="group"
-            aria-label="Component animation playback mode"
-          >
-            {(
-              [
-                ['inherit', 'Global'],
-                ['once', 'Once'],
-                ['repeat', 'Repeat'],
-              ] as const
-            ).map(([val, lbl]) => {
-              const active = (node.animationLoop ?? 'inherit') === val;
-              return (
-                <button
-                  key={val}
-                  type="button"
-                  onClick={() => updateNode(node.id, { animationLoop: val }, true)}
-                  className="px-2 py-0.5 rounded-[5px] text-[10px] font-bold transition-colors"
-                  style={{
-                    background: active ? 'var(--bg-pill-active)' : 'transparent',
-                    color: active ? 'var(--accent-secondary)' : 'var(--text-muted)',
-                  }}
-                >
-                  {lbl}
-                </button>
-              );
-            })}
+          <div className="flex items-center gap-1.5">
+            {!loopPlayback && (
+              <span
+                className="text-[9px] font-bold px-1 rounded"
+                style={{ background: 'var(--bg-accent-soft)', color: 'var(--accent-secondary)' }}
+                title="Saved per-component config; currently overridden by Global Once mode"
+              >
+                Saved
+              </span>
+            )}
+            <div
+              className="inline-flex rounded-[6px] p-0.5 gap-0.5"
+              style={{ background: 'var(--bg-input)', border: '1px solid var(--border-subtle)' }}
+              role="group"
+              aria-label="Component animation playback mode"
+            >
+              {(
+                [
+                  ['repeat', 'Repeat'],
+                  ['once', 'Once'],
+                ] as const
+              ).map(([val, lbl]) => {
+                const current = node.animationLoop === 'once' ? 'once' : 'repeat';
+                const active = current === val;
+                return (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => updateNode(node.id, { animationLoop: val }, true)}
+                    className="px-2 py-0.5 rounded-[5px] text-[10px] font-bold transition-colors"
+                    style={{
+                      background: active ? 'var(--bg-pill-active)' : 'transparent',
+                      color: active ? 'var(--accent-secondary)' : 'var(--text-muted)',
+                    }}
+                  >
+                    {lbl}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </FieldRow>
       </SectionBox>

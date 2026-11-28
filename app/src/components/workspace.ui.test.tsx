@@ -17,7 +17,7 @@ describe('NEXUS 3D UI Component Verification (jsdom + RTL)', () => {
   beforeEach(() => {
     localStorage.clear();
     useWorkspaceStore.getState().clearActiveScene();
-    useWorkspaceStore.setState({ past: [], future: [] });
+    useWorkspaceStore.setState({ past: [], future: [], isPresenting: false });
   });
 
   afterEach(() => {
@@ -469,10 +469,33 @@ describe('NEXUS 3D UI Component Verification (jsdom + RTL)', () => {
     fireEvent.click(screen.getByLabelText('Animate response after request finishes'));
     expect(useWorkspaceStore.getState().getActiveScene().connections[0].animateResponseAfterRequest).toBe(true);
 
-    // Global Repeat/Once unified toggle
-    fireEvent.click(screen.getByLabelText('Global Repeat mode'));
+    // Global Individual/Once segmented control on left of speed buttons (without erasing component settings)
+    const globalGroup = screen.getByRole('group', { name: 'Global animation mode' });
+    const speedBtn = screen.getByRole('button', { name: '0.5x' });
+    expect(Boolean(globalGroup.compareDocumentPosition(speedBtn) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+    // Per-component Animation Playback mode (Repeat / Once saved individually)
+    const compGroup = screen.getByRole('group', { name: 'Component animation playback mode' });
+    fireEvent.click(compGroup.querySelectorAll('button')[1]); // Once
+    expect(useWorkspaceStore.getState().getActiveScene().nodes[0].animationLoop).toBe('once');
+
+    // Toggle Global mode Individual <-> Once and verify component config stays saved
+    fireEvent.click(screen.getByLabelText('Global Once animation mode'));
     expect(useWorkspaceStore.getState().loopPlayback).toBe(false);
-    expect(screen.getByLabelText('Global Play Once mode')).toBeTruthy();
+    expect(useWorkspaceStore.getState().getActiveScene().globalAnimationMode).toBe('once');
+    expect(useWorkspaceStore.getState().getActiveScene().nodes[0].animationLoop).toBe('once');
+    fireEvent.click(screen.getByLabelText('Global Individual animation mode'));
+    expect(useWorkspaceStore.getState().loopPlayback).toBe(true);
+    expect(useWorkspaceStore.getState().getActiveScene().globalAnimationMode).toBe('individual');
+
+    fireEvent.click(compGroup.querySelectorAll('button')[0]); // Repeat
+    expect(useWorkspaceStore.getState().getActiveScene().nodes[0].animationLoop).toBe('repeat');
+
+    // Renaming path on canvas updates Timeline track name simultaneously
+    act(() => {
+      useWorkspaceStore.getState().renamePathTitle(conn.id, 'Email Verify');
+    });
+    expect(screen.getAllByText('Email Verify').length).toBeGreaterThanOrEqual(1);
 
     // Place and remove dashed Temporary Stop marker
     act(() => {
@@ -483,13 +506,6 @@ describe('NEXUS 3D UI Component Verification (jsdom + RTL)', () => {
     expect(marker).toBeTruthy();
     fireEvent.click(marker);
     expect(screen.queryByTestId('stop-marker-2')).toBeNull();
-
-    // Per-component Animation Playback mode (Global / Once / Repeat)
-    const compGroup = screen.getByRole('group', { name: 'Component animation playback mode' });
-    fireEvent.click(compGroup.querySelectorAll('button')[1]); // Once
-    expect(useWorkspaceStore.getState().getActiveScene().nodes[0].animationLoop).toBe('once');
-    fireEvent.click(compGroup.querySelectorAll('button')[2]); // Repeat
-    expect(useWorkspaceStore.getState().getActiveScene().nodes[0].animationLoop).toBe('repeat');
   });
 
   it('2D CONVERTER & CANVAS 2D TEXT TOOL: toggles 3D <-> 2D dimension and places text_2d nodes on Canvas2DView', () => {

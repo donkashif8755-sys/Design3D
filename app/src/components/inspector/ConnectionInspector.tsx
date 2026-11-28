@@ -449,12 +449,12 @@ const FlowEditor: React.FC<FlowEditorProps> = ({ connectionId, flow, onRemoveExt
         >
           {(
             [
-              ['inherit', 'Global'],
-              ['once', 'Once'],
               ['repeat', 'Repeat'],
+              ['once', 'Once'],
             ] as const
           ).map(([mode, lbl]) => {
-            const currentMode = flow.playMode ?? (flow.loop ? 'inherit' : 'once');
+            const currentMode =
+              flow.playMode === 'once' || !flow.loop ? 'once' : 'repeat';
             const active = currentMode === mode;
             return (
               <button
@@ -463,7 +463,7 @@ const FlowEditor: React.FC<FlowEditorProps> = ({ connectionId, flow, onRemoveExt
                 onClick={() =>
                   patch({
                     playMode: mode,
-                    loop: mode !== 'once',
+                    loop: mode === 'repeat',
                   })
                 }
                 className="px-2 py-0.5 rounded-[5px] text-[10px] font-bold transition-colors"
@@ -660,11 +660,21 @@ export const ConnectionInspector: React.FC<{ connection: WorkspaceConnection }> 
     p: Partial<NonNullable<WorkspaceConnection['titleSettings']>>,
     record = true
   ) => {
-    updateConnection(
-      connection.id,
-      { titleSettings: { ...titleSettings, ...p } },
-      record
-    );
+    const connPatch: Partial<WorkspaceConnection> = {
+      titleSettings: { ...titleSettings, ...p },
+    };
+    if (typeof p.text === 'string') {
+      const trimmed = p.text.trim();
+      connPatch.request = {
+        ...connection.request,
+        payloadLabel: p.text,
+        ...(trimmed ? { name: trimmed } : {}),
+      };
+      if (trimmed && src && dst) {
+        connPatch.label = `${src.name} → ${dst.name} (${trimmed})`;
+      }
+    }
+    updateConnection(connection.id, connPatch, record);
   };
 
   const patchTitleStyle = (stylePatch: Partial<TextStyle>, record = true) => {

@@ -142,6 +142,8 @@ export const createEmptyScene = (name = 'Scene 01'): WorkspaceScene => ({
   labelDisplayMode: 'all',
   defaultNodeLabelSize: 12,
   defaultPathTitleSize: 12,
+  globalPlayOnce: false,
+  globalAnimationMode: 'individual',
 });
 
 const createDefaultProject = (name = 'Untitled Architecture'): WorkspaceProject => {
@@ -541,6 +543,9 @@ const normalizeScene = (raw: unknown): WorkspaceScene | null => {
     saved3DLayout = { nodes: snapNodes, connections: snapConns };
   }
 
+  const globalMode: 'individual' | 'once' =
+    raw.globalAnimationMode === 'once' || raw.globalPlayOnce === true ? 'once' : 'individual';
+
   return {
     id: safeStr(raw.id, uid('scene')),
     name: safeStr(raw.name, 'Scene'),
@@ -566,7 +571,8 @@ const normalizeScene = (raw: unknown): WorkspaceScene | null => {
     stopMarkers: Array.isArray(raw.stopMarkers)
       ? (raw.stopMarkers as unknown[]).filter((v): v is number => typeof v === 'number' && v > 0)
       : [],
-    globalPlayOnce: typeof raw.globalPlayOnce === 'boolean' ? raw.globalPlayOnce : false,
+    globalPlayOnce: globalMode === 'once',
+    globalAnimationMode: globalMode,
   };
 };
 
@@ -1125,6 +1131,12 @@ const cloneSceneWithFreshIds = (target: WorkspaceScene): WorkspaceScene => {
 
 const initialData = loadInitialProjects();
 const initialTheme = loadInitialTheme();
+const initialProj =
+  initialData.projects.find((p) => p.id === initialData.activeProjectId) ?? initialData.projects[0];
+const initialScene =
+  initialProj?.scenes.find((s) => s.id === initialProj.activeSceneId) ?? initialProj?.scenes[0];
+const initialLoopPlayback =
+  initialScene?.globalAnimationMode !== 'once' && !initialScene?.globalPlayOnce;
 if (typeof document !== 'undefined') {
   document.documentElement.setAttribute('data-theme', initialTheme);
 }
@@ -1201,7 +1213,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
     totalElapsedTime: 0,
     timelineDuration: 6,
     speedMultiplier: 1,
-    loopPlayback: true,
+    loopPlayback: initialLoopPlayback,
     isPresenting: false,
     presentAutoOrbit: false,
     past: [],
@@ -1396,7 +1408,8 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
     switchScene: (sceneId) => {
       const state = get();
       const proj = state.getActiveProject();
-      if (!proj.scenes.some((s) => s.id === sceneId)) return;
+      const nextSc = proj.scenes.find((s) => s.id === sceneId);
+      if (!nextSc) return;
       const nextProjects = state.projects.map((p) =>
         p.id === proj.id ? { ...p, activeSceneId: sceneId } : p
       );
@@ -1404,6 +1417,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
       set({
         projects: nextProjects,
         ...TRANSIENT_RESET,
+        loopPlayback: nextSc.globalAnimationMode !== 'once' && !nextSc.globalPlayOnce,
         past: [],
         future: [],
         storageWarning: saveRes.ok ? null : saveRes.error ?? 'Failed to save to browser storage.',
@@ -1513,8 +1527,20 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
     },
 
     clearActiveScene: () => {
-      mutateActiveScene((s) => ({ ...s, nodes: [], connections: [], groups: [], layerOrder: [] }), true);
-      set({ ...TRANSIENT_RESET });
+      mutateActiveScene(
+        (s) => ({
+          ...s,
+          nodes: [],
+          connections: [],
+          groups: [],
+          layerOrder: [],
+          stopMarkers: [],
+          globalAnimationMode: 'individual',
+          globalPlayOnce: false,
+        }),
+        true
+      );
+      set({ ...TRANSIENT_RESET, loopPlayback: true, currentTime: 0, totalElapsedTime: 0 });
     },
 
     loadAuthFlowTemplate: (inNewScene = false) => {
@@ -2016,8 +2042,13 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
               color: c.titleSettings?.color ?? DEFAULT_TEXT_STYLE.color,
               bgOpacity: c.titleSettings?.bgOpacity ?? DEFAULT_TEXT_STYLE.bgOpacity,
             };
+            const srcNode = s.nodes.find((n) => n.id === c.sourceId);
+            const dstNode = s.nodes.find((n) => n.id === c.targetId);
+            const nextLabel =
+              srcNode && dstNode ? `${srcNode.name} → ${dstNode.name} (${trimmed})` : trimmed;
             return {
               ...c,
+              label: nextLabel,
               titleSettings: {
                 visible: true,
                 text: trimmed,
@@ -2029,7 +2060,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
                 color: prevStyle.color,
                 bgOpacity: prevStyle.bgOpacity,
               },
-              request: { ...c.request, payloadLabel: trimmed },
+              request: { ...c.request, name: trimmed, payloadLabel: trimmed },
             };
           }),
         }),
@@ -3151,8 +3182,12 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         };
       }),
     setLoopPlayback: (loop) => {
+      const mode: 'individual' | 'once' = loop ? 'individual' : 'once';
       set({ loopPlayback: loop });
-      mutateActiveScene((s) => ({ ...s, globalPlayOnce: !loop }), false);
+      mutateActiveScene(
+        (s) => ({ ...s, globalPlayOnce: !loop, globalAnimationMode: mode }),
+        false
+      );
     },
 
     addStopMarker: (time) => {
@@ -3178,8 +3213,12 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
       ),
 
     setGlobalPlayOnce: (once) => {
+      const mode: 'individual' | 'once' = once ? 'once' : 'individual';
       set({ loopPlayback: !once });
-      mutateActiveScene((s) => ({ ...s, globalPlayOnce: once }), false);
+      mutateActiveScene(
+        (s) => ({ ...s, globalPlayOnce: once, globalAnimationMode: mode }),
+        false
+      );
     },
 
     pushHistorySnapshot: () => {

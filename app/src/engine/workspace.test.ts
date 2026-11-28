@@ -992,17 +992,33 @@ describe('NEXUS 3D Workspace Engine & Store', () => {
       })
     ).toEqual({ visible: false, normalizedT: 1 });
 
-    // Individual component Once vs Repeat clock resolution
-    expect(resolveNodeAnimClock('once', 1.2, 9.0, 6, true)).toBe(6);
-    expect(resolveNodeAnimClock('repeat', 1.2, 9.0, 6, false)).toBe(1.2);
-
-    // Global Once/Repeat stays synced between store.loopPlayback & scene.globalPlayOnce
-    store.setLoopPlayback(false);
-    expect(useWorkspaceStore.getState().loopPlayback).toBe(false);
+    // Saved individual node/flow settings remain intact when toggling Global mode Individual <-> Once
+    store.updateNode(n1.id, { animationLoop: 'once' }, true);
+    store.updateNode(n2.id, { animationLoop: 'repeat' }, true);
+    store.setLoopPlayback(false); // Global Once forces everything once WITHOUT altering saved node/flow settings
+    expect(useWorkspaceStore.getState().getActiveScene().globalAnimationMode).toBe('once');
     expect(useWorkspaceStore.getState().getActiveScene().globalPlayOnce).toBe(true);
-    store.setLoopPlayback(true);
-    expect(useWorkspaceStore.getState().loopPlayback).toBe(true);
+    expect(resolveNodeAnimClock('repeat', 1.2, 9.0, 6, false)).toBe(6);
+    expect(useWorkspaceStore.getState().getActiveScene().nodes.find((n) => n.id === n1.id)?.animationLoop).toBe('once');
+    expect(useWorkspaceStore.getState().getActiveScene().nodes.find((n) => n.id === n2.id)?.animationLoop).toBe('repeat');
+
+    store.setLoopPlayback(true); // Switching back to Individual restores saved per-component behaviors
+    expect(useWorkspaceStore.getState().getActiveScene().globalAnimationMode).toBe('individual');
     expect(useWorkspaceStore.getState().getActiveScene().globalPlayOnce).toBe(false);
+    expect(resolveNodeAnimClock('once', 1.2, 9.0, 6, true)).toBe(6);
+    expect(resolveNodeAnimClock('repeat', 1.2, 9.0, 6, true)).toBe(9.0);
+
+    // Renaming path on canvas syncs Timeline/request.name & request.payloadLabel cleanly
+    store.renamePathTitle(conn.id, 'Email Verify');
+    let syncedConn = useWorkspaceStore.getState().getActiveScene().connections[0];
+    expect(syncedConn.titleSettings?.text).toBe('Email Verify');
+    expect(syncedConn.request.name).toBe('Email Verify');
+    expect(syncedConn.request.payloadLabel).toBe('Email Verify');
+
+    store.renamePathTitle(conn.id, 'Dashboard Route');
+    syncedConn = useWorkspaceStore.getState().getActiveScene().connections[0];
+    expect(syncedConn.titleSettings?.text).toBe('Dashboard Route');
+    expect(syncedConn.request.name).toBe('Dashboard Route');
 
     // Temporary Stop Markers pause right at marker timestamp and resume cleanly when play() is pressed again
     store.setTimelineDuration(8);
