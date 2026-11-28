@@ -24,7 +24,17 @@ import {
   useWorkspaceStore,
 } from '../store/useWorkspaceStore';
 import { buildAuthFlowTemplateScene } from '../schema/templates';
-import { applyEasing, buildConnectionPath, computeCornerResizeUpdates, findClosestPortId, getPortWorldPosition } from './pathGeometry';
+import {
+  applyEasing,
+  buildConnectionPath,
+  computeCornerResizeUpdates,
+  evaluateFlowPacketFrame,
+  findClosestPortId,
+  getEffectiveFlowDelay,
+  getEffectiveFlowDuration,
+  getPortWorldPosition,
+  resolveNodeAnimClock,
+} from './pathGeometry';
 import { COMPONENT_SCHEMAS } from '../schema/componentRegistry';
 import { DEFAULT_TEXT_STYLE } from '../types/workspace';
 import { getNodeLocalBounds, getNodeWorldBox } from '../components/scene/SelectionBounds3D';
@@ -917,5 +927,137 @@ describe('NEXUS 3D Workspace Engine & Store', () => {
     expect(localBounds.max[2] - localBounds.min[2]).toBeCloseTo(0.48, 2);
     const worldBox = getNodeWorldBox(updated);
     expect(worldBox.max.y).toBeGreaterThan(updated.position[1] + 1);
+  });
+
+  it('ANIMATION TIMING & LOOPING: enforces animateResponseAfterRequest sequencing, individual Once/Repeat playback across wraps, and temporary stop markers', () => {
+    const store = useWorkspaceStore.getState();
+    const n1 = store.addNode('server', [-3, 0, 0]);
+    const n2 = store.addNode('postgresql', [3, 0, 0]);
+    store.startConnecting(n1.id, 'east');
+    const conn = store.completeConnection(n2.id, 'west')!;
+
+    // Set request duration=2, speed=2 (effDur=2.0s), delay=0.5s => ends at 2.5s
+    store.updateConnectionFlow(conn.id, 'request', conn.request.id, { delay: 0.5, duration: 2, speed: 2 });
+    store.updateConnectionFlow(conn.id, 'response', conn.response.id, { delay: 0.2, duration: 4, speed: 2 });
+    let updatedConn = useWorkspaceStore.getState().getActiveScene().connections[0];
+    expect(getEffectiveFlowDuration(updatedConn.request)).toBeCloseTo(2.0, 4);
+    expect(getEffectiveFlowDelay(updatedConn, updatedConn.response)).toBeCloseTo(0.2, 4);
+
+    // Enabling animateResponseAfterRequest chains response strictly after request finishes (2.5s) and expands timeline if needed
+    store.updateConnection(conn.id, { animateResponseAfterRequest: true });
+    updatedConn = useWorkspaceStore.getState().getActiveScene().connections[0];
+    expect(getEffectiveFlowDelay(updatedConn, updatedConn.response)).toBeCloseTo(2.5, 4);
+    expect(useWorkspaceStore.getState().timelineDuration).toBeGreaterThanOrEqual(7);
+
+    const effResDelay = getEffectiveFlowDelay(updatedConn, updatedConn.response);
+    // While request is running (t = 1.5s < 2.5s), sequential response packet stays hidden
+    expect(
+      evaluateFlowPacketFrame({
+        flow: updatedConn.response,
+        effectiveDelay: effResDelay,
+        currentTime: 1.5,
+        totalElapsedTime: 1.5,
+        globalLoopPlayback: true,
+        packetIndex: 0,
+        packetCount: 1,
+        waitBeforeDelay: true,
+      }).visible
+    ).toBe(false);
+    // At t = 3.5s, response packet is 25% into its 4.0s return path
+    const midRes = evaluateFlowPacketFrame({
+      flow: updatedConn.response,
+      effectiveDelay: effResDelay,
+      currentTime: 3.5,
+      totalElapsedTime: 3.5,
+      globalLoopPlayback: true,
+      packetIndex: 0,
+      packetCount: 1,
+      waitBeforeDelay: true,
+    });
+    expect(midRes.visible).toBe(true);
+    expect(midRes.normalizedT).toBeCloseTo(0.25, 4);
+
+    // Individual 'once' flow finishes permanently across global loop wraps using totalElapsedTime
+    store.updateConnectionFlow(conn.id, 'request', conn.request.id, { playMode: 'once', loop: false });
+    const reqOnce = useWorkspaceStore.getState().getActiveScene().connections[0].request;
+    expect(
+      evaluateFlowPacketFrame({
+        flow: reqOnce,
+        effectiveDelay: reqOnce.delay,
+        currentTime: 1.0, // wrapped into loop #2!
+        totalElapsedTime: 8.0, // already past 0.5 + 2.0 = 2.5s
+        globalLoopPlayback: true,
+        packetIndex: 0,
+        packetCount: 1,
+      })
+    ).toEqual({ visible: false, normalizedT: 1 });
+
+    // Individual component Once vs Repeat clock resolution
+    expect(resolveNodeAnimClock('once', 1.2, 9.0, 6, true)).toBe(6);
+    expect(resolveNodeAnimClock('repeat', 1.2, 9.0, 6, false)).toBe(1.2);
+
+    // Global Once/Repeat stays synced between store.loopPlayback & scene.globalPlayOnce
+    store.setLoopPlayback(false);
+    expect(useWorkspaceStore.getState().loopPlayback).toBe(false);
+    expect(useWorkspaceStore.getState().getActiveScene().globalPlayOnce).toBe(true);
+    store.setLoopPlayback(true);
+    expect(useWorkspaceStore.getState().loopPlayback).toBe(true);
+    expect(useWorkspaceStore.getState().getActiveScene().globalPlayOnce).toBe(false);
+
+    // Temporary Stop Markers pause right at marker timestamp and resume cleanly when play() is pressed again
+    store.setTimelineDuration(8);
+    store.addStopMarker(2.2);
+    expect(useWorkspaceStore.getState().getActiveScene().stopMarkers).toEqual([2.2]);
+    store.setSpeedMultiplier(1);
+    store.setCurrentTime(2.15);
+    store.play();
+    store.advanceTime(0.1);
+    expect(useWorkspaceStore.getState().playbackState).toBe('paused');
+    expect(useWorkspaceStore.getState().currentTime).toBeCloseTo(2.2, 4);
+    store.play();
+    store.advanceTime(0.1);
+    expect(useWorkspaceStore.getState().playbackState).toBe('playing');
+    expect(useWorkspaceStore.getState().currentTime).toBeCloseTo(2.3, 4);
+    store.removeStopMarker(2.2);
+    expect(useWorkspaceStore.getState().getActiveScene().stopMarkers).toEqual([]);
+  });
+
+  it('2D CONVERTER & 2D TEXT TOOL (Shift+T): converts 3D flow <-> 2D planar while preserving elevations/rotations and syncs text_2d nodes', () => {
+    const store = useWorkspaceStore.getState();
+    const srv = store.addNode('server', [-2, 1.8, -1]);
+    store.updateNode(srv.id, { rotation: [0.25, 0.5, -0.15] }, true);
+    const db = store.addNode('postgresql', [3, 0.9, 2]);
+    store.startConnecting(srv.id, 'east');
+    const conn = store.completeConnection(db.id, 'west')!;
+    store.updateConnection(conn.id, { pathHeight: 1.4 });
+
+    const note2d = store.place2DTextNode([1.2, 0.6, -2.1], { initialText: '2D Label', startEditing: false });
+    expect(note2d.type).toBe('text_2d');
+    store.renameNode(note2d.id, 'Updated 2D Note');
+    const renamed = useWorkspaceStore.getState().getActiveScene().nodes.find((n) => n.id === note2d.id)!;
+    expect(renamed.config.kind === 'custom' && renamed.config.textContent).toBe('Updated 2D Note');
+
+    // Convert 3D -> 2D
+    store.convertSceneTo2D();
+    let sc = useWorkspaceStore.getState().getActiveScene();
+    expect(sc.dimension).toBe('2d');
+    expect(sc.saved3DLayout).toBeDefined();
+    const flatSrv = sc.nodes.find((n) => n.id === srv.id)!;
+    expect(flatSrv.position[1]).toBe(0);
+    expect(flatSrv.rotation[0]).toBe(0);
+    expect(flatSrv.rotation[2]).toBe(0);
+    expect(sc.connections[0].pathHeight).toBe(0);
+
+    // Move node horizontally in 2D, then convert back 2D -> 3D
+    store.updateNode(srv.id, { position: [-4.5, 0, 1.5] }, true);
+    store.convertSceneTo3D();
+    sc = useWorkspaceStore.getState().getActiveScene();
+    expect(sc.dimension).toBe('3d');
+    expect(sc.saved3DLayout).toBeUndefined();
+    const restoredSrv = sc.nodes.find((n) => n.id === srv.id)!;
+    expect(restoredSrv.position).toEqual([-4.5, 1.8, 1.5]);
+    expect(restoredSrv.rotation[0]).toBeCloseTo(0.25, 4);
+    expect(restoredSrv.rotation[2]).toBeCloseTo(-0.15, 4);
+    expect(sc.connections[0].pathHeight).toBeCloseTo(1.4, 4);
   });
 });

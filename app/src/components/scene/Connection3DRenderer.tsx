@@ -7,7 +7,13 @@ import {
   SceneNode,
   WorkspaceConnection,
 } from '../../types/workspace';
-import { applyEasing, buildConnectionPath, getPortWorldPosition } from '../../engine/pathGeometry';
+import {
+  applyEasing,
+  buildConnectionPath,
+  evaluateFlowPacketFrame,
+  getEffectiveFlowDelay,
+  getPortWorldPosition,
+} from '../../engine/pathGeometry';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import { resolveTextStyle } from '../inspector/TextStyleSection';
 import { CanvasLabelBox } from './CanvasLabelBox';
@@ -21,9 +27,17 @@ interface FlowRunnerProps {
   flow: FlowConfig;
   curve: THREE.Curve<THREE.Vector3>;
   dimmed: boolean;
+  effectiveDelay?: number;
+  waitBeforeDelay?: boolean;
 }
 
-const FlowRunner: React.FC<FlowRunnerProps> = ({ flow, curve, dimmed }) => {
+const FlowRunner: React.FC<FlowRunnerProps> = ({
+  flow,
+  curve,
+  dimmed,
+  effectiveDelay,
+  waitBeforeDelay = false,
+}) => {
   const packetsRef = useRef<THREE.Group>(null);
   const beamRef = useRef<THREE.Mesh>(null);
 
@@ -38,10 +52,11 @@ const FlowRunner: React.FC<FlowRunnerProps> = ({ flow, curve, dimmed }) => {
 
   useFrame(() => {
     if (!flow.enabled) return;
-    const elapsed = useWorkspaceStore.getState().currentTime;
-
-    const effectiveDuration = Math.max(0.4, flow.duration / Math.max(0.15, flow.speed * 0.5));
-    const tShifted = Math.max(0, elapsed - flow.delay);
+    const st = useWorkspaceStore.getState();
+    const elapsed = st.currentTime;
+    const totalElapsed = st.totalElapsedTime;
+    const globalLoop = st.loopPlayback;
+    const resolvedDelay = effectiveDelay ?? flow.delay;
 
     if (beamRef.current) {
       const mat = beamRef.current.material as THREE.MeshStandardMaterial;
@@ -64,17 +79,24 @@ const FlowRunner: React.FC<FlowRunnerProps> = ({ flow, curve, dimmed }) => {
     const stride = 1 + trailDots;
 
     for (let pIdx = 0; pIdx < packetCount; pIdx++) {
-      const phaseOffset = pIdx / packetCount;
-      let rawT = (tShifted / effectiveDuration + phaseOffset) % 1;
-      if (!flow.loop && tShifted / effectiveDuration >= 1) {
-        rawT = 1;
-      }
+      const { visible: packetVisible, normalizedT: rawT } = evaluateFlowPacketFrame({
+        flow,
+        effectiveDelay: resolvedDelay,
+        currentTime: elapsed,
+        totalElapsedTime: totalElapsed,
+        globalLoopPlayback: globalLoop,
+        packetIndex: pIdx,
+        packetCount,
+        waitBeforeDelay,
+      });
+
       const easedT = applyEasing(rawT, flow.easing);
       const u = flow.direction === 'reverse' ? 1 - easedT : easedT;
       const clampedU = Math.max(0, Math.min(1, u));
 
       const headObj = children[pIdx * stride];
       if (headObj) {
+        headObj.visible = packetVisible;
         const pos = curve.getPointAt(clampedU);
         if (flow.animationPreset === 'wave') {
           pos.y += Math.sin(clampedU * Math.PI * 6 + elapsed * 5) * 0.14;
@@ -88,12 +110,13 @@ const FlowRunner: React.FC<FlowRunnerProps> = ({ flow, curve, dimmed }) => {
         } else if (flow.startEndBehavior === 'bounce_end') {
           scale = 1 + Math.sin(clampedU * Math.PI) * 0.25;
         }
-        headObj.scale.setScalar(Math.max(0.01, scale));
+        headObj.scale.setScalar(packetVisible ? Math.max(0.01, scale) : 0.001);
       }
 
       for (let tr = 1; tr <= trailDots; tr++) {
         const trailObj = children[pIdx * stride + tr];
         if (!trailObj) continue;
+        trailObj.visible = packetVisible;
         const lag = tr * (flow.trailLength * 0.08);
         const trailU =
           flow.direction === 'reverse'
@@ -101,7 +124,7 @@ const FlowRunner: React.FC<FlowRunnerProps> = ({ flow, curve, dimmed }) => {
             : Math.max(0, clampedU - lag);
         const tPos = curve.getPointAt(trailU);
         trailObj.position.copy(tPos);
-        trailObj.scale.setScalar(Math.max(0.15, 1 - tr * 0.25));
+        trailObj.scale.setScalar(packetVisible ? Math.max(0.15, 1 - tr * 0.25) : 0.001);
       }
     }
   });
@@ -388,19 +411,22 @@ export const Connection3DRenderer: React.FC<Connection3DRendererProps> = ({
             transparent
             opacity={Math.min(1, connection.request.opacity * opacityMult)}
           />
-          {connection.bidirectional && (
-            <mesh position={reqEndPos} quaternion={reqArrowQuat}>
-              <coneGeometry args={[isSelected ? 0.1 : 0.08, 0.22, 10]} />
-              <meshStandardMaterial
-                color={isSelected ? '#c084fc' : connection.request.pathColor}
-                emissive={isSelected ? '#c084fc' : connection.request.pathColor}
-                emissiveIntensity={isSelected || isHovered ? 1.1 : isDimmed ? 0.15 : 0.6}
-                transparent
-                opacity={opacityMult}
-              />
-            </mesh>
-          )}
-          <FlowRunner flow={connection.request} curve={reqPath.curve} dimmed={isDimmed} />
+          <mesh position={reqEndPos} quaternion={reqArrowQuat}>
+            <coneGeometry args={[isSelected ? 0.1 : 0.08, 0.22, 10]} />
+            <meshStandardMaterial
+              color={isSelected ? '#c084fc' : connection.request.pathColor}
+              emissive={isSelected ? '#c084fc' : connection.request.pathColor}
+              emissiveIntensity={isSelected || isHovered ? 1.1 : isDimmed ? 0.15 : 0.6}
+              transparent
+              opacity={opacityMult}
+            />
+          </mesh>
+          <FlowRunner
+            flow={connection.request}
+            curve={reqPath.curve}
+            dimmed={isDimmed}
+            effectiveDelay={connection.request.delay}
+          />
         </>
       )}
 
@@ -432,19 +458,23 @@ export const Connection3DRenderer: React.FC<Connection3DRendererProps> = ({
             transparent
             opacity={Math.min(1, connection.response.opacity * opacityMult)}
           />
-          {connection.bidirectional && (
-            <mesh position={resStartPos} quaternion={resArrowQuat}>
-              <coneGeometry args={[isSelected ? 0.095 : 0.075, 0.2, 10]} />
-              <meshStandardMaterial
-                color={isSelected ? '#4ade80' : connection.response.pathColor}
-                emissive={isSelected ? '#4ade80' : connection.response.pathColor}
-                emissiveIntensity={isSelected || isHovered ? 1.1 : isDimmed ? 0.15 : 0.6}
-                transparent
-                opacity={opacityMult}
-              />
-            </mesh>
-          )}
-          <FlowRunner flow={connection.response} curve={resPath.curve} dimmed={isDimmed} />
+          <mesh position={resStartPos} quaternion={resArrowQuat}>
+            <coneGeometry args={[isSelected ? 0.095 : 0.075, 0.2, 10]} />
+            <meshStandardMaterial
+              color={isSelected ? '#4ade80' : connection.response.pathColor}
+              emissive={isSelected ? '#4ade80' : connection.response.pathColor}
+              emissiveIntensity={isSelected || isHovered ? 1.1 : isDimmed ? 0.15 : 0.6}
+              transparent
+              opacity={opacityMult}
+            />
+          </mesh>
+          <FlowRunner
+            flow={connection.response}
+            curve={resPath.curve}
+            dimmed={isDimmed}
+            effectiveDelay={getEffectiveFlowDelay(connection, connection.response)}
+            waitBeforeDelay={Boolean(connection.animateResponseAfterRequest)}
+          />
         </>
       )}
 

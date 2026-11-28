@@ -15,7 +15,11 @@ import {
 } from '../../types/workspace';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import { WireframeBox3D, getNodeLocalBounds } from './SelectionBounds3D';
-import { findClosestPortId, getPortWorldPosition } from '../../engine/pathGeometry';
+import {
+  findClosestPortId,
+  getPortWorldPosition,
+  resolveNodeAnimClock,
+} from '../../engine/pathGeometry';
 import { resolveTextStyle } from '../inspector/TextStyleSection';
 import { CanvasLabelBox } from './CanvasLabelBox';
 import {
@@ -23,6 +27,17 @@ import {
   getNodeLabelPositions,
   isVec3NonZero,
 } from '../../engine/labelLayout';
+
+const readNodeAnimClock = (animationLoop?: SceneNode['animationLoop']): number => {
+  const st = useWorkspaceStore.getState();
+  return resolveNodeAnimClock(
+    animationLoop,
+    st.currentTime,
+    st.totalElapsedTime,
+    st.timelineDuration,
+    st.loopPlayback
+  );
+};
 
 interface Node3DRendererProps {
   node: SceneNode;
@@ -100,10 +115,12 @@ const ServerModel: React.FC<{
   config: ServerConfig;
   nodeOpacity?: number;
   materialOverride?: string;
+  animationLoop?: SceneNode['animationLoop'];
 }> = ({
   config,
   nodeOpacity = 1,
   materialOverride,
+  animationLoop,
 }) => {
   const fanGroupRef = useRef<THREE.Group>(null);
   const layers = config.layers.length > 0 ? config.layers : [];
@@ -123,7 +140,7 @@ const ServerModel: React.FC<{
       });
       return;
     }
-    const t = useWorkspaceStore.getState().currentTime;
+    const t = readNodeAnimClock(animationLoop);
     fanGroupRef.current.children.forEach((fan, idx) => {
       fan.rotation.z = t * (6 + idx * 0.7);
     });
@@ -263,8 +280,12 @@ const ServerModel: React.FC<{
 };
 
 // ---------------- USER GROUP 3D MODEL ----------------
-const UserGroupModel: React.FC<{ config: UserGroupConfig }> = ({
+const UserGroupModel: React.FC<{
+  config: UserGroupConfig;
+  animationLoop?: SceneNode['animationLoop'];
+}> = ({
   config,
+  animationLoop,
 }) => {
   const groupRef = useRef<THREE.Group>(null);
   const count = Math.max(1, Math.min(100, config.userCount));
@@ -298,7 +319,7 @@ const UserGroupModel: React.FC<{ config: UserGroupConfig }> = ({
       });
       return;
     }
-    const t = useWorkspaceStore.getState().currentTime;
+    const t = readNodeAnimClock(animationLoop);
     if (config.animationStyle === 'idle_bob') {
       groupRef.current.rotation.y = 0;
       groupRef.current.scale.set(1, 1, 1);
@@ -402,10 +423,12 @@ const DatabaseModel: React.FC<{
   config: DatabaseConfig;
   nodeOpacity?: number;
   materialOverride?: string;
+  animationLoop?: SceneNode['animationLoop'];
 }> = ({
   config,
   nodeOpacity = 1,
   materialOverride,
+  animationLoop,
 }) => {
   const ringRef = useRef<THREE.Mesh>(null);
   const radius = Math.max(0.32, config.cylinderRadius);
@@ -422,7 +445,7 @@ const DatabaseModel: React.FC<{
       ringRef.current.scale.set(1, 1, 1);
       return;
     }
-    const t = useWorkspaceStore.getState().currentTime;
+    const t = readNodeAnimClock(animationLoop);
     ringRef.current.rotation.z = t * 1.8;
     const pulse = 1 + Math.sin(t * 4) * 0.06;
     ringRef.current.scale.set(pulse, pulse, 1);
@@ -501,8 +524,12 @@ const DatabaseModel: React.FC<{
 };
 
 // ---------------- API GATEWAY 3D MODEL ----------------
-const ApiGatewayModel: React.FC<{ config: ApiGatewayConfig }> = ({
+const ApiGatewayModel: React.FC<{
+  config: ApiGatewayConfig;
+  animationLoop?: SceneNode['animationLoop'];
+}> = ({
   config,
+  animationLoop,
 }) => {
   const rotorRef = useRef<THREE.Mesh>(null);
   useFrame(() => {
@@ -511,7 +538,7 @@ const ApiGatewayModel: React.FC<{ config: ApiGatewayConfig }> = ({
       rotorRef.current.rotation.y = 0;
       return;
     }
-    rotorRef.current.rotation.y = useWorkspaceStore.getState().currentTime * 1.4;
+    rotorRef.current.rotation.y = readNodeAnimClock(animationLoop) * 1.4;
   });
 
   const ingress = Math.min(6, Math.max(1, config.entryPoints));
@@ -582,7 +609,7 @@ const GenericSpecializedModel: React.FC<{
         backTextRef.current.visible = !showFront;
       }
     }
-    const t = useWorkspaceStore.getState().currentTime;
+    const t = readNodeAnimClock(node.animationLoop);
     if (config.kind === 'custom') {
       const baseY =
         config.geometryType === 'text'
@@ -1229,17 +1256,19 @@ export const Node3DRenderer: React.FC<Node3DRendererProps> = ({
           config={node.config}
           nodeOpacity={nodeOpacity}
           materialOverride={materialOverride}
+          animationLoop={node.animationLoop}
         />
       ) : node.config.kind === 'user_group' ? (
-        <UserGroupModel config={node.config} />
+        <UserGroupModel config={node.config} animationLoop={node.animationLoop} />
       ) : node.config.kind === 'database' ? (
         <DatabaseModel
           config={node.config}
           nodeOpacity={nodeOpacity}
           materialOverride={materialOverride}
+          animationLoop={node.animationLoop}
         />
       ) : node.config.kind === 'api_gateway' ? (
-        <ApiGatewayModel config={node.config} />
+        <ApiGatewayModel config={node.config} animationLoop={node.animationLoop} />
       ) : (
         <GenericSpecializedModel
           node={node}

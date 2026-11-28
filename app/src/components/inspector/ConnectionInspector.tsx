@@ -26,10 +26,10 @@ const inputStyle: React.CSSProperties = {
 
 const Row: React.FC<{ label: string; children: React.ReactNode }> = ({ label, children }) => (
   <div className="flex items-center justify-between gap-2 py-1 min-w-0">
-    <span className="text-[11px] font-medium min-w-0 truncate" style={{ color: 'var(--text-secondary)' }}>
+    <span className="text-[11px] font-medium flex-shrink-0" style={{ color: 'var(--text-secondary)' }}>
       {label}
     </span>
-    <div className="flex items-center justify-end gap-1.5 flex-1 min-w-0">{children}</div>
+    <div className="flex items-center justify-end gap-1.5 min-w-0">{children}</div>
   </div>
 );
 
@@ -440,13 +440,43 @@ const FlowEditor: React.FC<FlowEditorProps> = ({ connectionId, flow, onRemoveExt
         </select>
       </Row>
 
-      <Row label="Loop Flow">
-        <ToggleSwitch
-          size="sm"
-          checked={flow.loop}
-          onChange={(checked) => patch({ loop: checked })}
-          label="Repeat loop"
-        />
+      <Row label="Playback Mode">
+        <div
+          className="inline-flex rounded-[6px] p-0.5 gap-0.5"
+          style={{ background: 'var(--bg-input)', border: '1px solid var(--border-subtle)' }}
+          role="group"
+          aria-label="Flow animation playback mode"
+        >
+          {(
+            [
+              ['inherit', 'Global'],
+              ['once', 'Once'],
+              ['repeat', 'Repeat'],
+            ] as const
+          ).map(([mode, lbl]) => {
+            const currentMode = flow.playMode ?? (flow.loop ? 'inherit' : 'once');
+            const active = currentMode === mode;
+            return (
+              <button
+                key={mode}
+                type="button"
+                onClick={() =>
+                  patch({
+                    playMode: mode,
+                    loop: mode !== 'once',
+                  })
+                }
+                className="px-2 py-0.5 rounded-[5px] text-[10px] font-bold transition-colors"
+                style={{
+                  background: active ? 'var(--bg-pill-active)' : 'transparent',
+                  color: active ? 'var(--accent-secondary)' : 'var(--text-muted)',
+                }}
+              >
+                {lbl}
+              </button>
+            );
+          })}
+        </div>
       </Row>
 
       <Row label="Easing Curve">
@@ -872,16 +902,19 @@ export const ConnectionInspector: React.FC<{ connection: WorkspaceConnection }> 
               checked={connection.bidirectional}
               onChange={(checked) => updateConnection(connection.id, { bidirectional: checked })}
               label="Bidirectional"
+              ariaLabel="Toggle bidirectional response back path"
             />
           </Row>
-          <Row label="Animate After Request">
+          <Row label="Response Timing">
             <ToggleSwitch
               size="sm"
               checked={connection.animateResponseAfterRequest ?? false}
               onChange={(checked) =>
                 updateConnection(connection.id, { animateResponseAfterRequest: checked })
               }
-              label="Animate response after request finishes"
+              label="After Request"
+              ariaLabel="Animate response after request finishes"
+              title="Animate response only after request finishes traveling"
             />
           </Row>
           <Row label="Control Point 1">

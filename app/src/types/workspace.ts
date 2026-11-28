@@ -301,6 +301,7 @@ export interface SceneNode {
   textStyle?: TextStyle;
   labelOffset?: Vec3;
   labelManuallyPositioned?: boolean;
+  animationLoop?: 'inherit' | 'once' | 'repeat';
 }
 
 // --- Connection & Flow Engine Types ---
@@ -342,6 +343,7 @@ export interface FlowConfig {
   duration: number;
   direction: 'forward' | 'reverse';
   loop: boolean;
+  playMode?: 'inherit' | 'once' | 'repeat';
   delay: number;
   easing: EasingType;
   opacity: number;

@@ -8,6 +8,7 @@ import { RightInspector } from './inspector/RightInspector';
 import { ComponentInspector } from './inspector/ComponentInspector';
 import { ConnectionInspector } from './inspector/ConnectionInspector';
 import { TopToolbar } from './layout/TopToolbar';
+import { Canvas2DView } from './scene/Canvas2DView';
 import { CommandSearchModal } from './layout/CommandSearchModal';
 import { AnimationTimeline } from './timeline/AnimationTimeline';
 import { ErrorBoundary } from './common/ErrorBoundary';
@@ -226,7 +227,7 @@ describe('NEXUS 3D UI Component Verification (jsdom + RTL)', () => {
     expect(screen.queryByText('Direction / Loop')).toBeNull();
     expect(screen.getByText('Flow Duration')).toBeTruthy();
     expect(screen.getByText('Start Delay')).toBeTruthy();
-    expect(screen.getByText('Repeat loop')).toBeTruthy();
+    expect(screen.getByRole('group', { name: 'Flow animation playback mode' })).toBeTruthy();
 
     connContainer.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
       expect(cb.getAttribute('role')).toBe('switch');
@@ -240,7 +241,8 @@ describe('NEXUS 3D UI Component Verification (jsdom + RTL)', () => {
     expect(screen.queryByText('Direction / Bidirectional')).toBeNull();
     expect(screen.getByText('Path Thickness')).toBeTruthy();
     expect(screen.getByText('Parallel Offset')).toBeTruthy();
-    expect(screen.getAllByText('Bidirectional').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('Response Back')).toBeTruthy();
+    expect(screen.getByText('Bidirectional')).toBeTruthy();
     connContainer.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
       expect(cb.getAttribute('role')).toBe('switch');
       expect(cb.className).toContain('sr-only');
@@ -430,5 +432,88 @@ describe('NEXUS 3D UI Component Verification (jsdom + RTL)', () => {
     } finally {
       console.error = origErr;
     }
+  });
+
+  it('TIMELINE & INSPECTOR CONTROLS: renders single playhead line, Global Repeat/Once toggle, dashed Temp Stop marker, Response Back + Animate After Request, and component Animation Playback', () => {
+    const store = useWorkspaceStore.getState();
+    const srv = store.addNode('server', [-3, 0, 0]);
+    const db = store.addNode('postgresql', [3, 0, 0]);
+    store.startConnecting(srv.id, 'east');
+    const conn = store.completeConnection(db.id, 'west')!;
+
+    render(
+      <>
+        <AnimationTimeline />
+        <ConnectionInspector connection={conn} />
+        <ComponentInspector node={srv} />
+      </>
+    );
+
+    // Exactly ONE playhead line must render (never duplicate overlapping lines)
+    expect(screen.getAllByTestId('timeline-playhead-line')).toHaveLength(1);
+
+    // Individual flow Playback Mode on Request tab
+    const flowGroup = screen.getByRole('group', { name: 'Flow animation playback mode' });
+    fireEvent.click(flowGroup.querySelectorAll('button')[1]); // Once
+    expect(useWorkspaceStore.getState().getActiveScene().connections[0].request.loop).toBe(false);
+    expect(useWorkspaceStore.getState().getActiveScene().connections[0].request.playMode).toBe('once');
+
+    // Switch to Path tab -> removed legacy direction controls; kept Response Back + After Request toggle
+    fireEvent.click(screen.getByRole('button', { name: 'Path' }));
+    expect(screen.queryByText('Arrow Indicator')).toBeNull();
+    expect(screen.queryByText('Two-Way Path')).toBeNull();
+    expect(screen.getByText('Response Back')).toBeTruthy();
+    expect(screen.getByText('Response Timing')).toBeTruthy();
+    expect(screen.getByText('After Request')).toBeTruthy();
+
+    fireEvent.click(screen.getByLabelText('Animate response after request finishes'));
+    expect(useWorkspaceStore.getState().getActiveScene().connections[0].animateResponseAfterRequest).toBe(true);
+
+    // Global Repeat/Once unified toggle
+    fireEvent.click(screen.getByLabelText('Global Repeat mode'));
+    expect(useWorkspaceStore.getState().loopPlayback).toBe(false);
+    expect(screen.getByLabelText('Global Play Once mode')).toBeTruthy();
+
+    // Place and remove dashed Temporary Stop marker
+    act(() => {
+      useWorkspaceStore.getState().setCurrentTime(2.0);
+    });
+    fireEvent.click(screen.getByLabelText('Add temporary stop marker'));
+    const marker = screen.getByTestId('stop-marker-2');
+    expect(marker).toBeTruthy();
+    fireEvent.click(marker);
+    expect(screen.queryByTestId('stop-marker-2')).toBeNull();
+
+    // Per-component Animation Playback mode (Global / Once / Repeat)
+    const compGroup = screen.getByRole('group', { name: 'Component animation playback mode' });
+    fireEvent.click(compGroup.querySelectorAll('button')[1]); // Once
+    expect(useWorkspaceStore.getState().getActiveScene().nodes[0].animationLoop).toBe('once');
+    fireEvent.click(compGroup.querySelectorAll('button')[2]); // Repeat
+    expect(useWorkspaceStore.getState().getActiveScene().nodes[0].animationLoop).toBe('repeat');
+  });
+
+  it('2D CONVERTER & CANVAS 2D TEXT TOOL: toggles 3D <-> 2D dimension and places text_2d nodes on Canvas2DView', () => {
+    render(
+      <>
+        <TopToolbar onToggleMobileLibrary={() => {}} />
+        <Canvas2DView />
+      </>
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Convert to 2D' }));
+    expect(useWorkspaceStore.getState().getActiveScene().dimension).toBe('2d');
+    const canvas2d = screen.getByRole('region', { name: '2D Flow Canvas' });
+    expect(canvas2d).toBeTruthy();
+
+    const text2dBtn = screen.getByText('2D Text').closest('button')!;
+    fireEvent.click(text2dBtn);
+    expect(useWorkspaceStore.getState().transformMode).toBe('text_2d');
+
+    fireEvent.pointerDown(canvas2d, { button: 0, clientX: 240, clientY: 160 });
+    const nodes = useWorkspaceStore.getState().getActiveScene().nodes;
+    expect(nodes.some((n) => n.type === 'text_2d')).toBe(true);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Convert to 3D' }));
+    expect(useWorkspaceStore.getState().getActiveScene().dimension).toBe('3d');
   });
 });

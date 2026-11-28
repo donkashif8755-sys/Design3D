@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import { InlineTextEditor } from '../common/InlineTextEditor';
+import { getEffectiveFlowDelay } from '../../engine/pathGeometry';
 
 const TimelineTimeDisplay: React.FC = () => {
   const currentTime = useWorkspaceStore((s) => s.currentTime);
@@ -53,6 +54,7 @@ const TimelinePlayheadLine: React.FC = () => {
   const pct = Math.max(0, Math.min(100, (currentTime / Math.max(0.1, timelineDuration)) * 100));
   return (
     <div
+      data-testid="timeline-playhead-line"
       className="pointer-events-none absolute top-0 bottom-0 w-[2px] z-20"
       style={{
         left: `${pct}%`,
@@ -74,6 +76,7 @@ interface SequencerTrack {
   delay: number;
   duration: number;
   speed: number;
+  afterRequest?: boolean;
 }
 
 type ClipDragMode = 'move' | 'trim-start' | 'trim-end';
@@ -164,9 +167,7 @@ export const AnimationTimeline: React.FC = () => {
   const setLoopPlayback = useWorkspaceStore((s) => s.setLoopPlayback);
   const addStopMarker = useWorkspaceStore((s) => s.addStopMarker);
   const removeStopMarker = useWorkspaceStore((s) => s.removeStopMarker);
-  const setGlobalPlayOnce = useWorkspaceStore((s) => s.setGlobalPlayOnce);
   const stopMarkers: number[] = activeScene.stopMarkers ?? [];
-  const globalPlayOnce: boolean = activeScene.globalPlayOnce ?? false;
 
   const tracks = useMemo<SequencerTrack[]>(() => {
     return activeScene.connections.flatMap((c) => {
@@ -194,9 +195,10 @@ export const AnimationTimeline: React.FC = () => {
           prefix: c.response.statusLabel ?? 'RES',
           flowName: c.response.name,
           color: c.response.packetColor,
-          delay: c.response.delay,
+          delay: getEffectiveFlowDelay(c, c.response),
           duration: c.response.duration,
           speed: c.response.speed,
+          afterRequest: Boolean(c.animateResponseAfterRequest),
         });
       }
       c.extraAnimations.forEach((ex) => {
@@ -412,49 +414,46 @@ export const AnimationTimeline: React.FC = () => {
             <RotateCcw size={11} />
           </button>
 
+          {/* Unified Global Playback Mode (Repeat vs Play Once) */}
           <button
+            type="button"
             onClick={() => setLoopPlayback(!loopPlayback)}
-            className="p-1.5 rounded-[7px]"
+            className="flex items-center gap-1 px-2 py-1 rounded-[7px] text-[10px] font-bold"
             style={{
-              background: loopPlayback ? 'var(--bg-pill-active)' : 'var(--bg-pill)',
+              background: !loopPlayback ? 'var(--bg-pill-active)' : 'var(--bg-pill)',
               border: '1px solid var(--border-subtle)',
-              color: loopPlayback ? 'var(--accent-secondary)' : 'var(--text-muted)',
+              color: !loopPlayback ? 'var(--accent-secondary)' : 'var(--text-secondary)',
             }}
-            title="Loop Playback"
-            aria-label="Loop Playback"
+            title={
+              loopPlayback
+                ? 'Global Playback: Repeat repeatedly (click to switch to Play Once)'
+                : 'Global Playback: Play Once (click to switch to Repeat)'
+            }
+            aria-label={loopPlayback ? 'Global Repeat mode' : 'Global Play Once mode'}
           >
-            <Repeat size={11} />
+            {loopPlayback ? <Repeat size={11} /> : <Repeat1 size={11} />}
+            <span>{loopPlayback ? 'Repeat' : 'Once'}</span>
           </button>
 
-          {/* Once / Loop global toggle */}
+          {/* Toggle Temporary Stop Marker at current playhead (or clear/place) */}
           <button
-            onClick={() => setGlobalPlayOnce(!globalPlayOnce)}
-            className="flex items-center gap-1 px-1.5 py-1 rounded-[7px] text-[10px] font-bold"
-            style={{
-              background: globalPlayOnce ? 'var(--bg-pill-active)' : 'var(--bg-pill)',
-              border: '1px solid var(--border-subtle)',
-              color: globalPlayOnce ? 'var(--accent-secondary)' : 'var(--text-muted)',
-            }}
-            title={globalPlayOnce ? 'Play Once (click for repeat)' : 'Repeat (click for once)'}
-            aria-label={globalPlayOnce ? 'Play Once mode' : 'Repeat mode'}
-          >
-            {globalPlayOnce ? <Repeat1 size={11} /> : <Repeat size={11} />}
-            <span>{globalPlayOnce ? 'Once' : 'Loop'}</span>
-          </button>
-
-          {/* Add Stop Marker at current time */}
-          <button
+            type="button"
             onClick={() => {
-              const t = useWorkspaceStore.getState().currentTime;
-              if (t > 0.1) addStopMarker(Math.round(t * 10) / 10);
+              const t = Math.round(useWorkspaceStore.getState().currentTime * 10) / 10;
+              const existing = stopMarkers.find((m) => Math.abs(m - t) <= 0.15);
+              if (existing !== undefined) {
+                removeStopMarker(existing);
+              } else {
+                addStopMarker(t >= 0.1 ? t : Math.min(timelineDuration, 1.0));
+              }
             }}
             className="flex items-center gap-1 px-1.5 py-1 rounded-[7px] text-[10px] font-bold"
             style={{
-              background: 'var(--bg-pill)',
-              border: '1px solid var(--border-subtle)',
-              color: 'var(--text-muted)',
+              background: stopMarkers.length > 0 ? 'rgba(249, 115, 22, 0.14)' : 'var(--bg-pill)',
+              border: `1px solid ${stopMarkers.length > 0 ? 'rgba(249, 115, 22, 0.45)' : 'var(--border-subtle)'}`,
+              color: stopMarkers.length > 0 ? '#fb923c' : 'var(--text-muted)',
             }}
-            title="Add Temporary Stop at playhead position (animation pauses here)"
+            title="Toggle Temporary Stop dashed marker at playhead (also double-click ruler)"
             aria-label="Add temporary stop marker"
           >
             <OctagonX size={11} />
@@ -547,7 +546,16 @@ export const AnimationTimeline: React.FC = () => {
               <span>{tracks.length}</span>
             </div>
             <div className="flex-1 min-w-0 px-3 py-1 flex flex-col justify-center gap-0.5">
-              <div className="relative h-3 text-[9.5px] tabular-nums select-none" style={{ color: 'var(--text-muted)' }}>
+              <div
+                className="relative h-3.5 text-[9.5px] tabular-nums select-none cursor-crosshair"
+                style={{ color: 'var(--text-muted)' }}
+                title="Double-click ruler to add a Temporary Stop dashed marker"
+                onDoubleClick={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                  addStopMarker(Math.max(0.1, ratio * timelineDuration));
+                }}
+              >
                 {rulerTicks.map((t) => {
                   const pct = (t / Math.max(1, timelineDuration)) * 100;
                   return (
@@ -558,6 +566,29 @@ export const AnimationTimeline: React.FC = () => {
                     >
                       {t}s
                     </span>
+                  );
+                })}
+                {stopMarkers.map((mt) => {
+                  const mp = (mt / Math.max(1, timelineDuration)) * 100;
+                  return (
+                    <button
+                      key={`ruler_stop_${mt}`}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        removeStopMarker(mt);
+                      }}
+                      title={`Temporary Stop at ${mt.toFixed(1)}s — click to remove`}
+                      className="absolute top-0 -translate-x-1/2 px-1 rounded text-[8.5px] font-extrabold z-30 hover:opacity-100"
+                      style={{
+                        left: `${mp}%`,
+                        background: 'rgba(249, 115, 22, 0.25)',
+                        color: '#fb923c',
+                        border: '1px solid #f97316',
+                      }}
+                    >
+                      ⏸
+                    </button>
                   );
                 })}
               </div>
@@ -574,9 +605,8 @@ export const AnimationTimeline: React.FC = () => {
               Connect two 3D nodes (C) to populate animation tracks in the sequencer.
             </div>
           ) : (
-            <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden flex relative">
-              {/* Full-height playhead line spanning all tracks regardless of scroll */}
-              <TimelinePlayheadLine />
+            <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden">
+              <div className="flex min-h-full w-full items-stretch">
               {/* Track Names Column */}
               <div
                 className="w-[175px] sm:w-[225px] flex-shrink-0 border-r divide-y"
@@ -678,37 +708,44 @@ export const AnimationTimeline: React.FC = () => {
                       />
                     );
                   })}
-                  {/* Temporary Stop Marker dashed lines */}
+                  {/* Temporary Stop Marker dashed lines spanning full height */}
                   {stopMarkers.map((mt) => {
                     const mp = (mt / Math.max(1, timelineDuration)) * 100;
                     return (
                       <div
                         key={`stop_${mt}`}
-                        className="absolute top-0 bottom-0 z-30 cursor-pointer group"
+                        data-testid={`stop-marker-${mt}`}
+                        className="pointer-events-auto absolute top-0 bottom-0 z-30 cursor-pointer group -translate-x-1/2 px-1"
                         style={{ left: `${mp}%` }}
                         title={`Temporary Stop at ${mt.toFixed(1)}s — click to remove`}
-                        onClick={() => removeStopMarker(mt)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          removeStopMarker(mt);
+                        }}
                       >
                         <div
-                          className="absolute top-0 bottom-0 w-[2px]"
+                          className="h-full w-0 mx-auto"
                           style={{
-                            background: 'transparent',
                             borderLeft: '2px dashed #f97316',
-                            opacity: 0.85,
+                            opacity: 0.9,
                           }}
                         />
                         <span
-                          className="absolute top-0 left-1 text-[8px] font-bold px-1 rounded opacity-80 group-hover:opacity-100"
-                          style={{ background: '#f9731622', color: '#f97316', whiteSpace: 'nowrap' }}
+                          className="absolute top-0.5 left-2 text-[8.5px] font-bold px-1 rounded opacity-85 group-hover:opacity-100"
+                          style={{
+                            background: 'rgba(249, 115, 22, 0.2)',
+                            color: '#fb923c',
+                            border: '1px solid rgba(249, 115, 22, 0.5)',
+                            whiteSpace: 'nowrap',
+                          }}
                         >
-                          ⏸ {mt.toFixed(1)}s
+                          ⏸ {mt.toFixed(1)}s ×
                         </span>
                       </div>
                     );
                   })}
                   <TimelinePlayheadLine />
                 </div>
-                {/* NOTE: Full-height playhead is rendered at scroll-container level above */}
 
                 {tracks.map((tr, i) => {
                   const speedFactor = Math.max(0.15, tr.speed * 0.5);
@@ -778,6 +815,7 @@ export const AnimationTimeline: React.FC = () => {
                               {tr.flowName}
                             </span>
                             <span className="text-[9px] font-semibold opacity-80 tabular-nums flex-shrink-0">
+                              {tr.afterRequest ? '↳ ' : ''}
                               {tr.delay > 0
                                 ? `+${tr.delay.toFixed(1)}s · ${effDur.toFixed(1)}s`
                                 : `${effDur.toFixed(1)}s`}
@@ -809,6 +847,7 @@ export const AnimationTimeline: React.FC = () => {
                     </div>
                   );
                 })}
+              </div>
               </div>
             </div>
           )}

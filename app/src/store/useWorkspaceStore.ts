@@ -60,6 +60,7 @@ export const createDefaultFlow = (role: 'request' | 'response' | 'extra'): FlowC
       duration: 2.4,
       direction: 'forward',
       loop: true,
+      playMode: 'inherit',
       delay: 0,
       easing: 'easeInOut',
       opacity: 0.95,
@@ -295,6 +296,12 @@ const normalizeFlow = (
     duration: safeNum(raw.duration, def.duration, 0.2, 120),
     direction: raw.direction === 'reverse' ? 'reverse' : 'forward',
     loop: typeof raw.loop === 'boolean' ? raw.loop : def.loop,
+    playMode:
+      raw.playMode === 'once' || raw.playMode === 'repeat' || raw.playMode === 'inherit'
+        ? raw.playMode
+        : typeof raw.loop === 'boolean' && !raw.loop
+        ? 'once'
+        : 'inherit',
     delay: safeNum(raw.delay, def.delay, 0, 120),
     easing:
       typeof raw.easing === 'string' ? (raw.easing as FlowConfig['easing']) : def.easing,
@@ -381,6 +388,11 @@ const normalizeNode = (raw: unknown): SceneNode | null => {
     ...(Array.isArray(raw.labelOffset) ? { labelOffset: safeVec3(raw.labelOffset, [0, 0, 0]) } : {}),
     ...(typeof raw.labelManuallyPositioned === 'boolean'
       ? { labelManuallyPositioned: raw.labelManuallyPositioned }
+      : {}),
+    ...(raw.animationLoop === 'once' ||
+    raw.animationLoop === 'repeat' ||
+    raw.animationLoop === 'inherit'
+      ? { animationLoop: raw.animationLoop }
       : {}),
   };
 };
@@ -839,6 +851,7 @@ export interface WorkspaceStoreState {
   // Global animation engine
   playbackState: 'playing' | 'paused' | 'stopped';
   currentTime: number;
+  totalElapsedTime: number;
   timelineDuration: number;
   speedMultiplier: number;
   loopPlayback: boolean;
@@ -1185,6 +1198,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
     connectingFrom: null,
     playbackState: 'playing',
     currentTime: 0,
+    totalElapsedTime: 0,
     timelineDuration: 6,
     speedMultiplier: 1,
     loopPlayback: true,
@@ -1226,7 +1240,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         hoveredConnectionId: null,
         isEditingText: false,
         playbackState: 'playing',
-        ...(shouldRestart ? { currentTime: 0 } : {}),
+        ...(shouldRestart ? { currentTime: 0, totalElapsedTime: 0 } : {}),
       });
     },
     exitPresentMode: () => set({ isPresenting: false }),
@@ -2830,13 +2844,36 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
     },
 
     updateConnection: (connectionId, patch, recordHistory = true) => {
+      let maxRequiredDuration = get().timelineDuration;
       mutateActiveScene(
         (s) => ({
           ...s,
-          connections: s.connections.map((c) => (c.id === connectionId ? { ...c, ...patch } : c)),
+          connections: s.connections.map((c) => {
+            if (c.id !== connectionId) return c;
+            const nextConn = { ...c, ...patch };
+            if (patch.animateResponseAfterRequest && nextConn.bidirectional && nextConn.response.enabled) {
+              const reqEff = Math.max(
+                0.4,
+                nextConn.request.duration / Math.max(0.15, nextConn.request.speed * 0.5)
+              );
+              const resEff = Math.max(
+                0.4,
+                nextConn.response.duration / Math.max(0.15, nextConn.response.speed * 0.5)
+              );
+              const reqEnd = Math.max(0, nextConn.request.delay) + reqEff;
+              const totalEnd = Math.max(nextConn.response.delay, reqEnd) + resEff;
+              if (totalEnd > maxRequiredDuration) {
+                maxRequiredDuration = Math.min(120, Math.ceil(totalEnd));
+              }
+            }
+            return nextConn;
+          }),
         }),
         recordHistory
       );
+      if (maxRequiredDuration > get().timelineDuration) {
+        set({ timelineDuration: maxRequiredDuration });
+      }
     },
 
     updateConnectionFlow: (connectionId, role, flowId, patch, recordHistory = true) => {
@@ -2846,10 +2883,13 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
           ...s,
           connections: s.connections.map((c) => {
             if (c.id !== connectionId) return c;
+            const calcEnd = (f: FlowConfig, overrideDelay?: number) => {
+              const effDur = Math.max(0.4, f.duration / Math.max(0.15, f.speed * 0.5));
+              return Math.max(0, overrideDelay ?? f.delay) + effDur;
+            };
             const applyFlowPatch = (f: FlowConfig): FlowConfig => {
               const updated = { ...f, ...patch };
-              const effDur = Math.max(0.4, updated.duration / Math.max(0.15, updated.speed * 0.5));
-              const endAt = Math.max(0, updated.delay) + effDur;
+              const endAt = calcEnd(updated);
               if (
                 ('duration' in patch || 'delay' in patch || 'speed' in patch) &&
                 endAt > maxRequiredDuration
@@ -2858,14 +2898,30 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
               }
               return updated;
             };
-            if (role === 'request') return { ...c, request: applyFlowPatch(c.request) };
-            if (role === 'response') return { ...c, response: applyFlowPatch(c.response) };
-            return {
-              ...c,
-              extraAnimations: c.extraAnimations.map((f) =>
-                f.id === flowId ? applyFlowPatch(f) : f
-              ),
-            };
+            const nextConn =
+              role === 'request'
+                ? { ...c, request: applyFlowPatch(c.request) }
+                : role === 'response'
+                ? { ...c, response: applyFlowPatch(c.response) }
+                : {
+                    ...c,
+                    extraAnimations: c.extraAnimations.map((f) =>
+                      f.id === flowId ? applyFlowPatch(f) : f
+                    ),
+                  };
+            if (
+              nextConn.animateResponseAfterRequest &&
+              nextConn.bidirectional &&
+              nextConn.response.enabled &&
+              ('duration' in patch || 'delay' in patch || 'speed' in patch)
+            ) {
+              const reqEnd = calcEnd(nextConn.request);
+              const seqResEnd = calcEnd(nextConn.response, Math.max(nextConn.response.delay, reqEnd));
+              if (seqResEnd > maxRequiredDuration) {
+                maxRequiredDuration = Math.min(120, Math.ceil(seqResEnd));
+              }
+            }
+            return nextConn;
           }),
         }),
         recordHistory
@@ -3025,40 +3081,65 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
     },
 
     play: () =>
-      set((s) => ({
-        playbackState: 'playing',
-        currentTime:
-          !s.loopPlayback && s.currentTime >= s.timelineDuration - 1e-4 ? 0 : s.currentTime,
-      })),
+      set((s) => {
+        const shouldReset = !s.loopPlayback && s.currentTime >= s.timelineDuration - 1e-4;
+        return {
+          playbackState: 'playing',
+          currentTime: shouldReset ? 0 : s.currentTime,
+          ...(shouldReset ? { totalElapsedTime: 0 } : {}),
+        };
+      }),
     pause: () => set({ playbackState: 'paused' }),
-    stop: () => set({ playbackState: 'stopped', currentTime: 0 }),
-    resetTimeline: () => set({ currentTime: 0 }),
+    stop: () => set({ playbackState: 'stopped', currentTime: 0, totalElapsedTime: 0 }),
+    resetTimeline: () => set({ currentTime: 0, totalElapsedTime: 0 }),
     setCurrentTime: (t) =>
-      set((s) => ({ currentTime: Math.max(0, Math.min(s.timelineDuration, t)) })),
+      set((s) => {
+        const clamped = Math.max(0, Math.min(s.timelineDuration, t));
+        return { currentTime: clamped, totalElapsedTime: clamped };
+      }),
     advanceTime: (delta) =>
       set((s) => {
         if (s.playbackState !== 'playing') return s;
         const dur = Math.max(1, s.timelineDuration);
         const clampedDelta = Math.min(Math.max(0, delta), 0.1);
-        let next = s.currentTime + clampedDelta * s.speedMultiplier;
+        const dtScaled = clampedDelta * s.speedMultiplier;
+        const nextTotal = s.totalElapsedTime + dtScaled;
+        const rawNext = s.currentTime + dtScaled;
 
-        // Temporary Stop Markers — stop at first marker crossed
+        // Temporary Stop Markers — pause cleanly at the first crossed marker
         const scene = s.getActiveScene();
         const markers: number[] = scene.stopMarkers ?? [];
         for (const markerT of markers) {
-          if (markerT > s.currentTime && markerT <= next) {
-            return { currentTime: markerT, playbackState: 'paused' };
+          if (markerT > s.currentTime && markerT <= rawNext) {
+            return {
+              currentTime: markerT,
+              totalElapsedTime: s.totalElapsedTime + Math.max(0, markerT - s.currentTime),
+              playbackState: 'paused',
+            };
           }
         }
 
-        if (next >= dur) {
+        if (rawNext >= dur) {
           if (s.loopPlayback) {
-            next = next % dur;
-          } else {
-            return { currentTime: dur, playbackState: 'paused' };
+            const wrappedNext = rawNext % dur;
+            for (const markerT of markers) {
+              if (markerT > 0 && markerT <= wrappedNext) {
+                return {
+                  currentTime: markerT,
+                  totalElapsedTime: nextTotal,
+                  playbackState: 'paused',
+                };
+              }
+            }
+            return { currentTime: wrappedNext, totalElapsedTime: nextTotal };
           }
+          return {
+            currentTime: dur,
+            totalElapsedTime: s.totalElapsedTime + Math.max(0, dur - s.currentTime),
+            playbackState: 'paused',
+          };
         }
-        return { currentTime: next };
+        return { currentTime: rawNext, totalElapsedTime: nextTotal };
       }),
     setSpeedMultiplier: (speed) => set({ speedMultiplier: speed }),
     setTimelineDuration: (duration) =>
@@ -3069,24 +3150,37 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
           currentTime: Math.min(s.currentTime, nextDur),
         };
       }),
-    setLoopPlayback: (loop) => set({ loopPlayback: loop }),
+    setLoopPlayback: (loop) => {
+      set({ loopPlayback: loop });
+      mutateActiveScene((s) => ({ ...s, globalPlayOnce: !loop }), false);
+    },
 
-    addStopMarker: (time) =>
-      mutateActiveScene((s) => ({
-        ...s,
-        stopMarkers: [...(s.stopMarkers ?? []).filter((t) => Math.abs(t - time) > 0.05), time].sort(
-          (a, b) => a - b
-        ),
-      }), true),
+    addStopMarker: (time) => {
+      const snapped = Math.max(0.1, Math.round(time * 10) / 10);
+      mutateActiveScene(
+        (s) => ({
+          ...s,
+          stopMarkers: [...(s.stopMarkers ?? []).filter((t) => Math.abs(t - snapped) > 0.05), snapped].sort(
+            (a, b) => a - b
+          ),
+        }),
+        true
+      );
+    },
 
     removeStopMarker: (time) =>
-      mutateActiveScene((s) => ({
-        ...s,
-        stopMarkers: (s.stopMarkers ?? []).filter((t) => Math.abs(t - time) > 0.05),
-      }), true),
+      mutateActiveScene(
+        (s) => ({
+          ...s,
+          stopMarkers: (s.stopMarkers ?? []).filter((t) => Math.abs(t - time) > 0.05),
+        }),
+        true
+      ),
 
-    setGlobalPlayOnce: (once) =>
-      mutateActiveScene((s) => ({ ...s, globalPlayOnce: once }), true),
+    setGlobalPlayOnce: (once) => {
+      set({ loopPlayback: !once });
+      mutateActiveScene((s) => ({ ...s, globalPlayOnce: once }), false);
+    },
 
     pushHistorySnapshot: () => {
       const state = get();

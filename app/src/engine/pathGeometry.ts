@@ -1,5 +1,12 @@
 import * as THREE from 'three';
-import { EasingType, PathGeometryType, SceneNode, Vec3 } from '../types/workspace';
+import {
+  EasingType,
+  FlowConfig,
+  PathGeometryType,
+  SceneNode,
+  Vec3,
+  WorkspaceConnection,
+} from '../types/workspace';
 
 export function getPortWorldPosition(node: SceneNode, portId: string): THREE.Vector3 {
   const port = node.ports.find((p) => p.id === portId) ?? node.ports[0];
@@ -213,4 +220,94 @@ export function computeCornerResizeUpdates({
       },
     };
   });
+}
+
+export function getEffectiveFlowDuration(flow: Pick<FlowConfig, 'duration' | 'speed'>): number {
+  return Math.max(0.4, flow.duration / Math.max(0.15, flow.speed * 0.5));
+}
+
+export function getEffectiveFlowDelay(
+  conn: Pick<WorkspaceConnection, 'request' | 'animateResponseAfterRequest'>,
+  flow: Pick<FlowConfig, 'role' | 'delay'>
+): number {
+  if (flow.role === 'response' && conn.animateResponseAfterRequest) {
+    const reqEnd = conn.request.delay + getEffectiveFlowDuration(conn.request);
+    return Math.max(flow.delay, reqEnd);
+  }
+  return flow.delay;
+}
+
+export function resolveFlowShouldRepeat(
+  flow: Pick<FlowConfig, 'loop' | 'playMode'>,
+  globalLoopPlayback: boolean
+): boolean {
+  if (flow.playMode === 'once') return false;
+  if (flow.playMode === 'repeat') return true;
+  // Legacy `loop: false` without explicit `playMode` still means once
+  if (!flow.loop) return false;
+  return globalLoopPlayback;
+}
+
+/**
+ * Computes packet visibility and normalized [0..1] progress along its curve.
+ * Handles sequential Response-after-Request timing as well as Once vs Repeat playback
+ * using `totalElapsedTime` so an individual Once flow never replays on timeline loop wraps.
+ */
+export function evaluateFlowPacketFrame(opts: {
+  flow: FlowConfig;
+  effectiveDelay: number;
+  currentTime: number;
+  totalElapsedTime: number;
+  globalLoopPlayback: boolean;
+  packetIndex: number;
+  packetCount: number;
+  waitBeforeDelay?: boolean;
+}): { visible: boolean; normalizedT: number } {
+  const {
+    flow,
+    effectiveDelay,
+    currentTime,
+    totalElapsedTime,
+    globalLoopPlayback,
+    packetIndex,
+    packetCount,
+    waitBeforeDelay = false,
+  } = opts;
+  const effDur = getEffectiveFlowDuration(flow);
+  const repeats = resolveFlowShouldRepeat(flow, globalLoopPlayback);
+  const clock = repeats ? currentTime : totalElapsedTime;
+
+  if (waitBeforeDelay && clock < effectiveDelay) {
+    return { visible: false, normalizedT: 0 };
+  }
+
+  const shifted = Math.max(0, clock - effectiveDelay);
+  const phaseOffset = packetCount > 1 ? packetIndex / packetCount : 0;
+  const progress = shifted / effDur + phaseOffset;
+
+  if (!repeats && progress >= 1) {
+    return { visible: false, normalizedT: 1 };
+  }
+
+  const rawT = progress % 1;
+  return { visible: true, normalizedT: rawT };
+}
+
+/**
+ * Resolves the animation time fed into a 3D SceneNode's internal animation (spin, pulse, bob, fans, rotor).
+ */
+export function resolveNodeAnimClock(
+  animationLoop: SceneNode['animationLoop'],
+  currentTime: number,
+  totalElapsedTime: number,
+  timelineDuration: number,
+  globalLoopPlayback: boolean
+): number {
+  const mode = animationLoop ?? 'inherit';
+  const repeats = mode === 'repeat' || (mode === 'inherit' && globalLoopPlayback);
+  if (repeats) {
+    return globalLoopPlayback ? totalElapsedTime : currentTime;
+  }
+  // Once: animate across one timeline cycle and settle at end until Stop/Reset/Scrub
+  return Math.min(totalElapsedTime, Math.max(1, timelineDuration));
 }

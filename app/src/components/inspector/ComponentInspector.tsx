@@ -488,6 +488,38 @@ export const ComponentInspector: React.FC<{ node: SceneNode }> = ({ node }) => {
             className="w-7 h-6 bg-transparent border-0 cursor-pointer"
           />
         </FieldRow>
+        <FieldRow label="Animation Playback">
+          <div
+            className="inline-flex rounded-[6px] p-0.5 gap-0.5"
+            style={{ background: 'var(--bg-input)', border: '1px solid var(--border-subtle)' }}
+            role="group"
+            aria-label="Component animation playback mode"
+          >
+            {(
+              [
+                ['inherit', 'Global'],
+                ['once', 'Once'],
+                ['repeat', 'Repeat'],
+              ] as const
+            ).map(([val, lbl]) => {
+              const active = (node.animationLoop ?? 'inherit') === val;
+              return (
+                <button
+                  key={val}
+                  type="button"
+                  onClick={() => updateNode(node.id, { animationLoop: val }, true)}
+                  className="px-2 py-0.5 rounded-[5px] text-[10px] font-bold transition-colors"
+                  style={{
+                    background: active ? 'var(--bg-pill-active)' : 'transparent',
+                    color: active ? 'var(--accent-secondary)' : 'var(--text-muted)',
+                  }}
+                >
+                  {lbl}
+                </button>
+              );
+            })}
+          </div>
+        </FieldRow>
       </SectionBox>
 
       {/* SPECIALIZED INSPECTOR BY COMPONENT KIND */}

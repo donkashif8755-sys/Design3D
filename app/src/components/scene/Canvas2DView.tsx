@@ -11,7 +11,13 @@ import {
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import { COMPONENT_SCHEMAS } from '../../schema/componentRegistry';
 import { getNodeLocalBounds, getNodeWorldBox } from './SelectionBounds3D';
-import { applyEasing, findClosestPortId, getPortWorldPosition } from '../../engine/pathGeometry';
+import {
+  applyEasing,
+  evaluateFlowPacketFrame,
+  findClosestPortId,
+  getEffectiveFlowDelay,
+  getPortWorldPosition,
+} from '../../engine/pathGeometry';
 import { hexToRgba, resolveTextStyle } from '../inspector/TextStyleSection';
 import { InlineTextEditor } from '../common/InlineTextEditor';
 import { getEffectiveLabelMode } from '../../engine/labelLayout';
@@ -165,6 +171,8 @@ function build2DSvgPath(
 interface PacketTrackDescriptor {
   id: string;
   flow: FlowConfig;
+  effectiveDelay: number;
+  waitBeforeDelay?: boolean;
   sample: (t: number) => [number, number];
 }
 
@@ -186,7 +194,10 @@ const Canvas2DPacketDriver: React.FC<{
       lastTs = now;
       const store = useWorkspaceStore.getState();
       store.advanceTime(dt);
-      const elapsed = useWorkspaceStore.getState().currentTime;
+      const after = useWorkspaceStore.getState();
+      const elapsed = after.currentTime;
+      const totalElapsed = after.totalElapsedTime;
+      const globalLoop = after.loopPlayback;
 
       for (const tr of tracks) {
         const f = tr.flow;
@@ -197,16 +208,26 @@ const Canvas2DPacketDriver: React.FC<{
             : f.animationPreset === 'multi_packets'
             ? Math.max(2, f.packetCount)
             : Math.max(1, f.packetCount);
-        const effDur = Math.max(0.4, f.duration / Math.max(0.15, f.speed * 0.5));
-        const tShifted = Math.max(0, elapsed - f.delay);
 
         for (let pIdx = 0; pIdx < count; pIdx++) {
           const el = circleRefs.current[`${tr.id}_p_${pIdx}`];
           if (!el) continue;
-          const phase = pIdx / count;
-          let rawT = (tShifted / effDur + phase) % 1;
-          if (!f.loop && tShifted / effDur >= 1) rawT = 1;
-          const eased = applyEasing(rawT, f.easing);
+          const { visible, normalizedT } = evaluateFlowPacketFrame({
+            flow: f,
+            effectiveDelay: tr.effectiveDelay,
+            currentTime: elapsed,
+            totalElapsedTime: totalElapsed,
+            globalLoopPlayback: globalLoop,
+            packetIndex: pIdx,
+            packetCount: count,
+            waitBeforeDelay: Boolean(tr.waitBeforeDelay),
+          });
+          if (!visible) {
+            el.style.display = 'none';
+            continue;
+          }
+          el.style.display = '';
+          const eased = applyEasing(normalizedT, f.easing);
           const u = f.direction === 'reverse' ? 1 - eased : eased;
           const [x, y] = tr.sample(Math.max(0, Math.min(1, u)));
           el.setAttribute('cx', x.toFixed(1));
@@ -524,12 +545,23 @@ export const Canvas2DView: React.FC = () => {
       if (c.request.enabled) {
         const key = `${c.id}_req`;
         dimmedMap[key] = isDimmed;
-        tracks.push({ id: key, flow: c.request, sample: reqPath.sample });
+        tracks.push({
+          id: key,
+          flow: c.request,
+          effectiveDelay: c.request.delay,
+          sample: reqPath.sample,
+        });
       }
       if (c.bidirectional && c.response.enabled) {
         const key = `${c.id}_res`;
         dimmedMap[key] = isDimmed;
-        tracks.push({ id: key, flow: c.response, sample: resPath.sample });
+        tracks.push({
+          id: key,
+          flow: c.response,
+          effectiveDelay: getEffectiveFlowDelay(c, c.response),
+          waitBeforeDelay: Boolean(c.animateResponseAfterRequest),
+          sample: resPath.sample,
+        });
       }
       c.extraAnimations.forEach((exFlow) => {
         if (!exFlow.enabled) return;
@@ -544,7 +576,12 @@ export const Canvas2DView: React.FC = () => {
         );
         const key = `${c.id}_ex_${exFlow.id}`;
         dimmedMap[key] = isDimmed;
-        tracks.push({ id: key, flow: exFlow, sample: exPath.sample });
+        tracks.push({
+          id: key,
+          flow: exFlow,
+          effectiveDelay: exFlow.delay,
+          sample: exPath.sample,
+        });
       });
     }
     return { items, tracks, dimmedMap };
@@ -1003,44 +1040,88 @@ export const Canvas2DView: React.FC = () => {
 
         {/* Connection Curves & Hit Paths */}
         <g className="pointer-events-auto">
-          {connectionData.items.map(({ conn, reqPath, isSelected, isDimmed }) => {
+          {connectionData.items.map(({ conn, reqPath, resPath, isSelected, isDimmed }) => {
             const strokeColor = isSelected ? '#c084fc' : conn.request.flowColor;
+            const resStrokeColor = isSelected ? '#4ade80' : conn.response.pathColor;
             const strokeW = Math.max(1.8, conn.thickness * view.pxPerMeter * 1.45) + (isSelected ? 1.2 : 0);
             const op = isDimmed ? 0.28 : 0.92;
             const [endX, endY] = reqPath.sample(0.97);
-            const [startX, startY] = reqPath.sample(0.03);
+            const [resStartX, resStartY] = resPath.sample(0.03);
             return (
               <g key={conn.id}>
-                <path
-                  d={reqPath.d}
-                  fill="none"
-                  stroke="transparent"
-                  strokeWidth={16}
-                  style={{ cursor: 'pointer' }}
-                  onPointerEnter={() => setHoveredConnection(conn.id)}
-                  onPointerLeave={() => {
-                    if (hoveredConnectionId === conn.id) setHoveredConnection(null);
-                  }}
-                  onPointerDown={(e) => {
-                    if (isPresenting || e.button !== 0 || isHandMode) return;
-                    e.stopPropagation();
-                    selectConnection(conn.id);
-                  }}
-                />
-                <path
-                  d={reqPath.d}
-                  fill="none"
-                  stroke={strokeColor}
-                  strokeWidth={strokeW}
-                  strokeOpacity={op}
-                  strokeDasharray={conn.request.animationPreset === 'flowing_dashed' ? '7 4' : undefined}
-                  className="pointer-events-none"
-                />
-                {conn.bidirectional && (
-                  <ArrowHead2D x={endX} y={endY} tx={reqPath.endTangent[0]} ty={reqPath.endTangent[1]} color={strokeColor} opacity={op} />
+                {conn.request.enabled && (
+                  <>
+                    <path
+                      d={reqPath.d}
+                      fill="none"
+                      stroke="transparent"
+                      strokeWidth={16}
+                      style={{ cursor: 'pointer' }}
+                      onPointerEnter={() => setHoveredConnection(conn.id)}
+                      onPointerLeave={() => {
+                        if (hoveredConnectionId === conn.id) setHoveredConnection(null);
+                      }}
+                      onPointerDown={(e) => {
+                        if (isPresenting || e.button !== 0 || isHandMode) return;
+                        e.stopPropagation();
+                        selectConnection(conn.id);
+                      }}
+                    />
+                    <path
+                      d={reqPath.d}
+                      fill="none"
+                      stroke={strokeColor}
+                      strokeWidth={strokeW}
+                      strokeOpacity={op}
+                      strokeDasharray={conn.request.animationPreset === 'flowing_dashed' ? '7 4' : undefined}
+                      className="pointer-events-none"
+                    />
+                    <ArrowHead2D
+                      x={endX}
+                      y={endY}
+                      tx={reqPath.endTangent[0]}
+                      ty={reqPath.endTangent[1]}
+                      color={strokeColor}
+                      opacity={op}
+                    />
+                  </>
                 )}
-                {conn.bidirectional && (
-                  <ArrowHead2D x={startX} y={startY} tx={-reqPath.startTangent[0]} ty={-reqPath.startTangent[1]} color={conn.response.flowColor} opacity={op} />
+                {conn.bidirectional && conn.response.enabled && (
+                  <>
+                    <path
+                      d={resPath.d}
+                      fill="none"
+                      stroke="transparent"
+                      strokeWidth={14}
+                      style={{ cursor: 'pointer' }}
+                      onPointerEnter={() => setHoveredConnection(conn.id)}
+                      onPointerLeave={() => {
+                        if (hoveredConnectionId === conn.id) setHoveredConnection(null);
+                      }}
+                      onPointerDown={(e) => {
+                        if (isPresenting || e.button !== 0 || isHandMode) return;
+                        e.stopPropagation();
+                        selectConnection(conn.id);
+                      }}
+                    />
+                    <path
+                      d={resPath.d}
+                      fill="none"
+                      stroke={resStrokeColor}
+                      strokeWidth={Math.max(1.4, strokeW * 0.85)}
+                      strokeOpacity={op * 0.9}
+                      strokeDasharray={conn.response.animationPreset === 'flowing_dashed' ? '6 4' : undefined}
+                      className="pointer-events-none"
+                    />
+                    <ArrowHead2D
+                      x={resStartX}
+                      y={resStartY}
+                      tx={-resPath.startTangent[0]}
+                      ty={-resPath.startTangent[1]}
+                      color={resStrokeColor}
+                      opacity={op}
+                    />
+                  </>
                 )}
               </g>
             );

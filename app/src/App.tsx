@@ -20,6 +20,8 @@ import {
   PanelRightOpen,
   Pause,
   Play,
+  Repeat,
+  Repeat1,
   RotateCcw,
   RotateCw,
   Scaling,
@@ -73,6 +75,7 @@ export function App() {
   const activeProject = useWorkspaceStore((s) => s.getActiveProject());
   const playbackState = useWorkspaceStore((s) => s.playbackState);
   const speedMultiplier = useWorkspaceStore((s) => s.speedMultiplier);
+  const loopPlayback = useWorkspaceStore((s) => s.loopPlayback);
   const cameraMode = useWorkspaceStore((s) => s.cameraMode);
   const transformMode = useWorkspaceStore((s) => s.transformMode);
   const isPresenting = useWorkspaceStore((s) => s.isPresenting);
@@ -82,6 +85,7 @@ export function App() {
   const setCameraMode = useWorkspaceStore((s) => s.setCameraMode);
   const updateSceneSettings = useWorkspaceStore((s) => s.updateSceneSettings);
   const setSpeedMultiplier = useWorkspaceStore((s) => s.setSpeedMultiplier);
+  const setLoopPlayback = useWorkspaceStore((s) => s.setLoopPlayback);
   const switchScene = useWorkspaceStore((s) => s.switchScene);
   const play = useWorkspaceStore((s) => s.play);
   const pause = useWorkspaceStore((s) => s.pause);
@@ -604,6 +608,22 @@ export function App() {
             aria-label="Playback speed"
           >
             {speedMultiplier}x
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setLoopPlayback(!loopPlayback)}
+            className="flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-bold"
+            style={{
+              background: !loopPlayback ? 'var(--bg-pill-active)' : 'var(--bg-pill)',
+              border: '1px solid var(--border-subtle)',
+              color: !loopPlayback ? 'var(--accent-secondary)' : 'var(--text-secondary)',
+            }}
+            title={loopPlayback ? 'Global: Repeat (click for Once)' : 'Global: Play Once (click for Repeat)'}
+            aria-label={loopPlayback ? 'Global Repeat mode' : 'Global Play Once mode'}
+          >
+            {loopPlayback ? <Repeat size={11} /> : <Repeat1 size={11} />}
+            <span>{loopPlayback ? 'Repeat' : 'Once'}</span>
           </button>
 
           <div className="w-[1px] h-4 mx-0.5" style={{ background: 'var(--border-subtle)' }} />
