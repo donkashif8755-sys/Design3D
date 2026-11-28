@@ -1036,11 +1036,11 @@ export const Canvas2DView: React.FC = () => {
                   strokeDasharray={conn.request.animationPreset === 'flowing_dashed' ? '7 4' : undefined}
                   className="pointer-events-none"
                 />
-                {conn.directionIndicator !== 'reverse' && (
+                {conn.bidirectional && (
                   <ArrowHead2D x={endX} y={endY} tx={reqPath.endTangent[0]} ty={reqPath.endTangent[1]} color={strokeColor} opacity={op} />
                 )}
-                {(conn.directionIndicator === 'bidirectional' || conn.directionIndicator === 'reverse') && (
-                  <ArrowHead2D x={startX} y={startY} tx={-reqPath.startTangent[0]} ty={-reqPath.startTangent[1]} color={conn.bidirectional ? conn.response.flowColor : strokeColor} opacity={op} />
+                {conn.bidirectional && (
+                  <ArrowHead2D x={startX} y={startY} tx={-reqPath.startTangent[0]} ty={-reqPath.startTangent[1]} color={conn.response.flowColor} opacity={op} />
                 )}
               </g>
             );

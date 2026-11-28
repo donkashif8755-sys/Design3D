@@ -866,28 +866,22 @@ export const ConnectionInspector: React.FC<{ connection: WorkspaceConnection }> 
               style={inputStyle}
             />
           </Row>
-          <Row label="Arrow Indicator">
-            <select
-              value={connection.directionIndicator}
-              onChange={(e) =>
-                updateConnection(connection.id, {
-                  directionIndicator: e.target.value as WorkspaceConnection['directionIndicator'],
-                })
-              }
-              className="max-w-full min-w-0"
-              style={inputStyle}
-            >
-              <option value="bidirectional">Bidirectional</option>
-              <option value="forward">Forward Only</option>
-              <option value="reverse">Reverse Only</option>
-            </select>
-          </Row>
-          <Row label="Two-Way Path">
+          <Row label="Response Back">
             <ToggleSwitch
               size="sm"
               checked={connection.bidirectional}
               onChange={(checked) => updateConnection(connection.id, { bidirectional: checked })}
               label="Bidirectional"
+            />
+          </Row>
+          <Row label="Animate After Request">
+            <ToggleSwitch
+              size="sm"
+              checked={connection.animateResponseAfterRequest ?? false}
+              onChange={(checked) =>
+                updateConnection(connection.id, { animateResponseAfterRequest: checked })
+              }
+              label="Animate response after request finishes"
             />
           </Row>
           <Row label="Control Point 1">

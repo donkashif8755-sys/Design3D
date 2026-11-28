@@ -388,8 +388,7 @@ export const Connection3DRenderer: React.FC<Connection3DRendererProps> = ({
             transparent
             opacity={Math.min(1, connection.request.opacity * opacityMult)}
           />
-          {(connection.directionIndicator === 'forward' ||
-            connection.directionIndicator === 'bidirectional') && (
+          {connection.bidirectional && (
             <mesh position={reqEndPos} quaternion={reqArrowQuat}>
               <coneGeometry args={[isSelected ? 0.1 : 0.08, 0.22, 10]} />
               <meshStandardMaterial
@@ -433,8 +432,7 @@ export const Connection3DRenderer: React.FC<Connection3DRendererProps> = ({
             transparent
             opacity={Math.min(1, connection.response.opacity * opacityMult)}
           />
-          {(connection.directionIndicator === 'reverse' ||
-            connection.directionIndicator === 'bidirectional') && (
+          {connection.bidirectional && (
             <mesh position={resStartPos} quaternion={resArrowQuat}>
               <coneGeometry args={[isSelected ? 0.095 : 0.075, 0.2, 10]} />
               <meshStandardMaterial

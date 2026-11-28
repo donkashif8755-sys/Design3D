@@ -442,10 +442,10 @@ const normalizeConnection = (
     pathHeight: safeNum(raw.pathHeight, 0.9, -5, 10),
     thickness: safeNum(raw.thickness, 0.032, 0.005, 0.5),
     bidirectional: typeof raw.bidirectional === 'boolean' ? raw.bidirectional : true,
-    directionIndicator:
-      raw.directionIndicator === 'forward' || raw.directionIndicator === 'reverse'
-        ? raw.directionIndicator
-        : 'bidirectional',
+    animateResponseAfterRequest:
+      typeof raw.animateResponseAfterRequest === 'boolean'
+        ? raw.animateResponseAfterRequest
+        : false,
     parallelOffset: safeNum(raw.parallelOffset, 0, -10, 10),
     ...(titleSettings ? { titleSettings } : {}),
     request: normalizeFlow(raw.request, 'request'),
@@ -551,6 +551,10 @@ const normalizeScene = (raw: unknown): WorkspaceScene | null => {
         : undefined,
     defaultNodeLabelSize: safeNum(raw.defaultNodeLabelSize, 12, 10, 32),
     defaultPathTitleSize: safeNum(raw.defaultPathTitleSize, 12, 10, 32),
+    stopMarkers: Array.isArray(raw.stopMarkers)
+      ? (raw.stopMarkers as unknown[]).filter((v): v is number => typeof v === 'number' && v > 0)
+      : [],
+    globalPlayOnce: typeof raw.globalPlayOnce === 'boolean' ? raw.globalPlayOnce : false,
   };
 };
 
@@ -1030,6 +1034,9 @@ export interface WorkspaceStoreState {
   setSpeedMultiplier: (speed: number) => void;
   setTimelineDuration: (duration: number) => void;
   setLoopPlayback: (loop: boolean) => void;
+  addStopMarker: (time: number) => void;
+  removeStopMarker: (time: number) => void;
+  setGlobalPlayOnce: (once: boolean) => void;
   enterPresentMode: () => void;
   exitPresentMode: () => void;
   setPresentAutoOrbit: (enabled: boolean) => void;
@@ -2796,7 +2803,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         pathHeight: 0.9,
         thickness: 0.032,
         bidirectional: true,
-        directionIndicator: 'bidirectional',
+        animateResponseAfterRequest: false,
         parallelOffset: existingBetween * 0.35,
         titleSettings: {
           visible: true,
@@ -2927,7 +2934,6 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
               pathHeight: preset.pathHeight,
               thickness: preset.thickness,
               bidirectional: preset.bidirectional,
-              directionIndicator: preset.bidirectional ? 'bidirectional' : 'forward',
               request: { ...structuredClone(preset.request), id: c.request.id },
               response: { ...structuredClone(preset.response), id: c.response.id },
             };
@@ -3035,6 +3041,16 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         const dur = Math.max(1, s.timelineDuration);
         const clampedDelta = Math.min(Math.max(0, delta), 0.1);
         let next = s.currentTime + clampedDelta * s.speedMultiplier;
+
+        // Temporary Stop Markers — stop at first marker crossed
+        const scene = s.getActiveScene();
+        const markers: number[] = scene.stopMarkers ?? [];
+        for (const markerT of markers) {
+          if (markerT > s.currentTime && markerT <= next) {
+            return { currentTime: markerT, playbackState: 'paused' };
+          }
+        }
+
         if (next >= dur) {
           if (s.loopPlayback) {
             next = next % dur;
@@ -3054,6 +3070,23 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => {
         };
       }),
     setLoopPlayback: (loop) => set({ loopPlayback: loop }),
+
+    addStopMarker: (time) =>
+      mutateActiveScene((s) => ({
+        ...s,
+        stopMarkers: [...(s.stopMarkers ?? []).filter((t) => Math.abs(t - time) > 0.05), time].sort(
+          (a, b) => a - b
+        ),
+      }), true),
+
+    removeStopMarker: (time) =>
+      mutateActiveScene((s) => ({
+        ...s,
+        stopMarkers: (s.stopMarkers ?? []).filter((t) => Math.abs(t - time) > 0.05),
+      }), true),
+
+    setGlobalPlayOnce: (once) =>
+      mutateActiveScene((s) => ({ ...s, globalPlayOnce: once }), true),
 
     pushHistorySnapshot: () => {
       const state = get();

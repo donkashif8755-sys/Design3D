@@ -154,7 +154,7 @@ function makeConn(
     pathHeight: opts.pathHeight ?? 0.45,
     thickness: 0.034,
     bidirectional: false,
-    directionIndicator: 'forward',
+    animateResponseAfterRequest: false,
     parallelOffset: opts.parallelOffset ?? 0,
     request: makeFlow(
       idx,

@@ -377,7 +377,7 @@ export interface WorkspaceConnection {
   pathHeight: number;
   thickness: number;
   bidirectional: boolean;
-  directionIndicator: 'forward' | 'bidirectional' | 'reverse';
+  animateResponseAfterRequest: boolean;
   parallelOffset: number;
   titleSettings?: PathTitleSettings;
   request: FlowConfig;
@@ -460,6 +460,8 @@ export interface WorkspaceScene {
   labelDisplayMode?: LabelDisplayMode;
   defaultNodeLabelSize?: number;
   defaultPathTitleSize?: number;
+  stopMarkers?: number[];
+  globalPlayOnce?: boolean;
 }
 
 export interface WorkspaceProject {
